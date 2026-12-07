@@ -19,7 +19,9 @@ if TYPE_CHECKING:
 
 import numpy as np
 from medmlx_core.errors import ModelExecutionError
+from medmlx_core.nax_conv import PackedWeightCache, nax_available, nax_conv3d, nax_conv3d_beneficial
 from medmlx_core.runtime import import_mlx
+from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_conv3d_eligible
 from medmlx_core.typing import ArrayLayer, MlxRuntime, NeuralRuntime
 
 from synthseg_mlx._typing import IndexArray
@@ -102,22 +104,98 @@ class CompensatedConv3d(nn.Conv3d):
         return mx.transpose(result, (0, 2, 3, 4, 1))
 
 
+class FastConv3d(nn.Conv3d):
+    """3x3x3 NDHWC convolution using small-channel Metal or M5 NAX kernels."""
+
+    def __init__(
+        self,
+        inputs: int,
+        outputs: int,
+        kernel: int,
+        *,
+        packed_cache: PackedWeightCache,
+        fp16: bool = False,
+    ) -> None:
+        """Initialize checkpoint-shaped Conv3d with optional NAX FP16 dispatch."""
+        super().__init__(inputs, outputs, kernel, padding=kernel // 2)
+        self._packed_cache = packed_cache
+        self._fp16 = fp16
+        self._fp16_pair: tuple[int, int, NativeArray, NativeArray] | None = None
+
+    def _fp16_params(self) -> tuple[NativeArray, NativeArray]:
+        """Cache FP16 weight and bias casts keyed by current parameter identities."""
+        weight_id, bias_id = id(self.weight), id(self.bias)
+        cached = self._fp16_pair
+        if cached is not None and cached[0] == weight_id and cached[1] == bias_id:
+            return cached[2], cached[3]
+        weight_fp16 = self.weight.astype(mx.float16)
+        bias_fp16 = self.bias.astype(mx.float16)
+        self._fp16_pair = (weight_id, bias_id, weight_fp16, bias_fp16)
+        return weight_fp16, bias_fp16
+
+    def __call__(self, values: NativeArray) -> NativeArray:
+        """Apply small-channel, M5 NAX, or fallback Conv3d over NDHWC tensors."""
+        spatial = (int(values.shape[1]), int(values.shape[2]), int(values.shape[3]))
+        in_channels = int(values.shape[-1])
+        out_channels = int(self.weight.shape[0])
+        if self._fp16:
+            weight_fp16, bias_fp16 = self._fp16_params()
+            if nax_available(mx) and nax_conv3d_beneficial(
+                spatial, in_channels, out_channels, dtype_bits=16
+            ):
+                packed = self._packed_cache.get(weight_fp16, layout="ndhwc", mx=mx)
+                return nax_conv3d(
+                    values.astype(mx.float16), packed, bias_fp16, layout="ndhwc", mx=mx
+                ).astype(mx.float32)
+            conv_out = mx.conv3d(values.astype(mx.float16), weight_fp16, padding=1) + bias_fp16
+            return conv_out.astype(mx.float32)
+        if in_channels == 1 and small_channel_conv3d_eligible(
+            values, self.weight, layout="ndhwc"
+        ):
+            return small_channel_conv3d(values, self.weight, self.bias, layout="ndhwc", mx=mx)
+        if nax_available(mx) and nax_conv3d_beneficial(
+            spatial, in_channels, out_channels, dtype_bits=32
+        ):
+            packed = self._packed_cache.get(self.weight, layout="ndhwc", mx=mx)
+            return nax_conv3d(values, packed, self.bias, layout="ndhwc", mx=mx)
+        if in_channels in (2, 3, 4) and small_channel_conv3d_eligible(
+            values, self.weight, layout="ndhwc"
+        ):
+            return small_channel_conv3d(values, self.weight, self.bias, layout="ndhwc", mx=mx)
+        return super().__call__(values)
+
+
 class CheckpointLayers(nn.Module):
     """MLX layers whose names match the source graph."""
 
-    def __init__(self, *, accuracy_ops: CompensatedFloat32Operators | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        accuracy_ops: CompensatedFloat32Operators | None = None,
+        packed_cache: PackedWeightCache | None = None,
+        fp16_conv3d: bool = False,
+    ) -> None:
         """Initialize named checkpoint layers and optional arithmetic operators."""
         super().__init__()
         self._accuracy_ops = accuracy_ops
+        self._packed_cache = packed_cache if packed_cache is not None else PackedWeightCache()
+        self._fp16_conv3d = fp16_conv3d
         self.layer_names: list[str] = []
 
     def conv(self, name: str, inputs: int, outputs: int, kernel: int) -> None:
-        """Add a named native or compensated three-dimensional convolution."""
-        layer = (
-            nn.Conv3d(inputs, outputs, kernel, padding=kernel // 2)
-            if self._accuracy_ops is None
-            else CompensatedConv3d(inputs, outputs, kernel, self._accuracy_ops)
-        )
+        """Add a named native, NAX-accelerated, or compensated 3D convolution."""
+        if self._accuracy_ops is not None:
+            layer: NativeConv3d = CompensatedConv3d(inputs, outputs, kernel, self._accuracy_ops)
+        elif kernel == 3:
+            layer = FastConv3d(
+                inputs,
+                outputs,
+                kernel,
+                packed_cache=self._packed_cache,
+                fp16=self._fp16_conv3d,
+            )
+        else:
+            layer = nn.Conv3d(inputs, outputs, kernel, padding=kernel // 2)
         setattr(self, name, layer)
         self.layer_names.append(name)
 
@@ -210,9 +288,15 @@ class UNet(CheckpointLayers):
         kernel_size: int = 3,
         skip_n_concatenations: int = 0,
         accuracy_ops: CompensatedFloat32Operators | None = None,
+        packed_cache: PackedWeightCache | None = None,
+        fp16_conv3d: bool = False,
     ) -> None:
         """Construct the source five-level encoder and decoder for the requested labels."""
-        super().__init__(accuracy_ops=accuracy_ops)
+        super().__init__(
+            accuracy_ops=accuracy_ops,
+            packed_cache=packed_cache,
+            fp16_conv3d=fp16_conv3d,
+        )
         if features < 1 or kernel_size not in (3, 5) or skip_n_concatenations not in range(5):
             raise ModelExecutionError("Invalid SynthSeg U-Net architecture")
         self.prefix = prefix
@@ -291,11 +375,20 @@ class RobustSegmentation(nn.Module):
         *,
         features: int = 24,
         denoiser_features: int = 16,
+        packed_cache: PackedWeightCache | None = None,
+        fp16_conv3d: bool = False,
     ) -> None:
         """Construct the coarse, denoiser, and fine segmentation networks."""
         super().__init__()
         self.groups = groups
-        self.coarse = UNet(1, groups, "unet", features=features)
+        self.coarse = UNet(
+            1,
+            groups,
+            "unet",
+            features=features,
+            packed_cache=packed_cache,
+            fp16_conv3d=fp16_conv3d,
+        )
         self.denoiser = UNet(
             groups,
             groups,
@@ -305,7 +398,14 @@ class RobustSegmentation(nn.Module):
             skip_n_concatenations=2,
         )
         channels = 1 + (groups - 1 if groups <= 2 else groups)
-        self.fine = UNet(channels, labels, "unet2", features=features)
+        self.fine = UNet(
+            channels,
+            labels,
+            "unet2",
+            features=features,
+            packed_cache=packed_cache,
+            fp16_conv3d=fp16_conv3d,
+        )
 
     def hard_groups(self, probabilities: NativeArray) -> NativeArray:
         """Argmax over the last axis, one-hot encoded back to ``groups`` float32 channels."""
@@ -671,7 +771,7 @@ class SynthSegModel(nn.Module):
         if not np.array_equal(np.unique(labels_qc), np.arange(len(np.unique(labels_qc)))):
             raise ModelExecutionError("SynthSeg MLX requires contiguous QC class indices")
         self.variant = parse_variant(robust=robust, fast=fast, v1=v1)
-        if precision not in {"source-fp32", "compensated-fp32"}:
+        if precision not in {"source-fp32", "compensated-fp32", "fast-fp16"}:
             raise ModelExecutionError(f"Unknown SynthSeg precision {precision!r}")
         if precision == "compensated-fp32" and self.variant is not SynthSegVariant.STANDARD:
             raise ModelExecutionError("Compensated SynthSeg supports the standard 2.0 graph")
@@ -681,6 +781,8 @@ class SynthSegModel(nn.Module):
             from medmlx_core.compensated import CompensatedFloat32Operators as AccuracyOperators
 
             self._accuracy_ops = AccuracyOperators(mx, 1, 1e-3)
+        self._packed_cache = PackedWeightCache()
+        fp16_conv3d = precision == "fast-fp16"
         if self.variant.robust:
             if labels_denoiser is None or not labels_denoiser.size:
                 raise ModelExecutionError("SynthSeg robust requires explicit denoiser labels")
@@ -689,6 +791,8 @@ class SynthSegModel(nn.Module):
                 len(labels_segmentation),
                 features=features,
                 denoiser_features=denoiser_features,
+                packed_cache=self._packed_cache,
+                fp16_conv3d=fp16_conv3d,
             )
         else:
             self.segmentation = UNet(
@@ -697,6 +801,8 @@ class SynthSegModel(nn.Module):
                 "unet",
                 features=features,
                 accuracy_ops=self._accuracy_ops,
+                packed_cache=self._packed_cache,
+                fp16_conv3d=fp16_conv3d,
             )
         self.parcellation = (
             UNet(
@@ -705,6 +811,8 @@ class SynthSegModel(nn.Module):
                 "unet_parc",
                 features=features,
                 accuracy_ops=self._accuracy_ops,
+                packed_cache=self._packed_cache,
+                fp16_conv3d=fp16_conv3d,
             )
             if parc
             else None
@@ -918,6 +1026,7 @@ class SynthSegModel(nn.Module):
 
 __all__ = [
     "CheckpointLayers",
+    "FastConv3d",
     "QCNet",
     "SynthSegModel",
     "UNet",

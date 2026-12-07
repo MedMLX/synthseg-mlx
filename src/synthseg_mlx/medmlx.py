@@ -370,6 +370,8 @@ def run(
             them. Input/output aliases are always refused. A rerun also removes a
             ``posteriors.nii.gz`` it does not write.
         precision: ``source-fp32`` (default) keeps each variant's arithmetic.
+            ``fast-fp16`` casts 3x3x3 convolutions to float16 for NAX acceleration while
+            keeping normalization, ELU, softmax, QC and returned posteriors in float32.
             ``compensated-fp32`` is limited to the standard 2.0 graph and uses
             compensated Metal operators for segmentation/parcellation convolution,
             normalization, ELU, softmax and smoothing. It smooths each segmentation
@@ -403,7 +405,7 @@ def run(
 
     started = time.perf_counter()
     variant = parse_variant(robust=robust, fast=fast, v1=v1)
-    if precision not in {"source-fp32", "compensated-fp32"}:
+    if precision not in {"source-fp32", "compensated-fp32", "fast-fp16"}:
         raise InvalidInputError(f"Unknown SynthSeg precision {precision!r}")
     if precision == "compensated-fp32" and variant is not SynthSegVariant.STANDARD:
         raise InvalidInputError("Compensated SynthSeg supports the standard 2.0 graph")
@@ -608,6 +610,7 @@ def _execute(
         import_mlx,
         mlx_default_device_name,
     )
+    from medmlx_core.typing import MlxRuntime
 
     mlxc = import_mlx()
     from synthseg_mlx.mlx_engine import predict_arrays
@@ -641,7 +644,7 @@ def _execute(
         "source_revision": (
             SYNTHSEG_REVISION if variant is SynthSegVariant.STANDARD else UPSTREAM_REVISION
         ),
-        "mlx_default_device": mlx_default_device_name(mlxc),
+        "mlx_default_device": mlx_default_device_name(cast(MlxRuntime, mlxc)),
         "preprocessing_seconds": round(preprocessing_seconds, 6),
         "model_load_seconds": round(model_load_seconds, 6),
         "network_seconds": round(network_seconds, 6),

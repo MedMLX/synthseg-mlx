@@ -501,3 +501,49 @@ def test_segmentation_and_qc_without_parcellation(tmp_path: Path, name: str) -> 
         np.testing.assert_allclose(
             actual, cast(RealArray, fixture[field]), rtol=1e-5, atol=1e-6, err_msg=field
         )
+
+
+def test_fast_fp16_preserves_float32_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``fast-fp16`` keeps float32 outputs and matches the recorded standard predictions."""
+    fixture = load_variant("standard")
+    paths = write_weights(tmp_path, fixture)
+    model = SynthSegModel.from_safetensors(
+        paths[0],
+        fixture["labels_segmentation"],
+        paths[1],
+        fixture["labels_parcellation"],
+        paths[2],
+        fixture["labels_qc"],
+        fixture["flip_indices"],
+        labels_denoiser=fixture["labels_denoiser"],
+        features=int(fixture["features"]),
+        denoiser_features=int(fixture["denoiser_features"]),
+        qc_shape=int(fixture["qc_shape"]),
+        precision="fast-fp16",
+    )
+    segmentation, parcellation, quality = predict_numpy(model, fixture["input"])
+    assert parcellation is not None
+    for actual, field in (
+        (segmentation, "segmentation"),
+        (parcellation, "parcellation"),
+        (quality, "qc"),
+    ):
+        assert actual.dtype == np.float32
+        assert np.isfinite(actual).all()
+        np.testing.assert_allclose(
+            actual, cast(RealArray, fixture[field]), rtol=1e-2, atol=5e-3, err_msg=field
+        )
+    monkeypatch.setenv("MEDMLX_NAX_CONV", "0")
+    fallback_seg, fallback_parc, fallback_qc = predict_numpy(model, fixture["input"])
+    assert fallback_parc is not None
+    for actual, field in (
+        (fallback_seg, "segmentation"),
+        (fallback_parc, "parcellation"),
+        (fallback_qc, "qc"),
+    ):
+        assert actual.dtype == np.float32
+        np.testing.assert_allclose(
+            actual, cast(RealArray, fixture[field]), rtol=1e-2, atol=5e-3, err_msg=field
+        )
