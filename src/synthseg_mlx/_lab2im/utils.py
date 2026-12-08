@@ -65,6 +65,7 @@ from typing import Literal, cast, overload
 
 import nibabel as nib_runtime
 import numpy as np
+from medmlx_core.volumes import save_nifti
 
 from synthseg_mlx._typing import (
     DoubleArray,
@@ -181,7 +182,7 @@ def save_volume(volume: RealArray, aff: RealArray | Literal["FS"] | None, header
                 n_dims, _ = get_dims(volume.shape)
             res = cast(Resolution, reformat_to_list(res, length=n_dims, dtype=None))
             nifty.header.set_zooms(cast(Sequence[float], res))
-        nib.save(nifty, path)
+        save_nifti(nifty, path)
 
 
 @overload

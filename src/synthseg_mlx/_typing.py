@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 from collections.abc import Sequence
+from os import PathLike
 from typing import NotRequired, Protocol, TypedDict
 
 import numpy as np
@@ -89,6 +91,15 @@ class ImageVolume(Protocol):
         ...
     def set_data_dtype(self, datatype: str) -> None:
         """Set the output image data dtype."""
+        ...
+    def to_filename(self, filename: str | PathLike[str]) -> None:
+        """Write the image to a path using its format."""
+        ...
+    def to_stream(self, io_obj: io.IOBase) -> None:
+        """Serialize the complete single-file NIfTI to a stream."""
+        ...
+    def set_filename(self, filename: str) -> None:
+        """Record the file path on the image's file map."""
         ...
 
 
