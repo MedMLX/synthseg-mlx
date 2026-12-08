@@ -38,7 +38,7 @@ keywords = [
   "parcellation",
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.2,<0.4",
+  "medmlx-core[nifti]>=0.3.5,<0.4",
   "mlx==0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.0,<3",
@@ -58,6 +58,7 @@ synthseg = "synthseg_mlx.medmlx:MODEL"
 
 [project.optional-dependencies]
 dev = [
+  "hypothesis>=6.140,<7",
   "pyright==1.1.414",
   "pytest>=8.4,<10",
   "ruff>=0.13,<1",

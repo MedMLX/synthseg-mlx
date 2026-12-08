@@ -21,7 +21,7 @@ from typing import cast
 
 import numpy as np
 import numpy.typing as npt
-from scipy.ndimage import find_objects
+from medmlx_core.postprocess import keep_largest_component
 
 from synthseg_mlx._lab2im import edit_volumes, utils
 from synthseg_mlx._typing import (
@@ -110,7 +110,7 @@ def preprocess(
     if crop is not None:
         crop = utils.reformat_to_list(crop, length=n_dims, dtype='int')
         crop_shape = [utils.find_closest_number_divisible_by_m(s, 2 ** n_levels, 'higher') for s in crop]
-        im, crop_idx = edit_volumes.crop_volume(im, cropping_shape=crop_shape, return_crop_idx=True)
+        im, crop_idx = edit_volumes.crop_volume(im, cropping_shape=crop_shape, return_crop_idx=True, n_dims=n_dims)
     else:
         crop_idx = None
 
@@ -125,7 +125,7 @@ def preprocess(
     min_pad = cast(list[int], utils.reformat_to_list(min_pad, length=n_dims, dtype='int'))
     min_pad = [utils.find_closest_number_divisible_by_m(s, 2 ** n_levels, 'higher') for s in min_pad]
     pad_shape = np.maximum(pad_shape, min_pad)
-    im, pad_idx = edit_volumes.pad_volume(im, padding_shape=pad_shape, return_pad_idx=True)
+    im, pad_idx = edit_volumes.pad_volume(im, padding_shape=pad_shape, return_pad_idx=True, n_dims=n_dims)
 
     # add batch and channel axes
     im = utils.add_axis(im, axis=[0, -1])
@@ -261,12 +261,7 @@ def report_volumes(volumes: RealArray, volumes_parc: RealArray | None, labels_se
 
 def largest_component(mask: BoolArray) -> BoolArray:
     """Return the largest connected component of ``mask`` (all False if ``mask`` is empty)."""
-    # Empty margins cannot affect connectivity or component scan order.
-    region = find_objects(mask, max_label=1)[0]
-    result = np.zeros_like(mask)
-    if region is not None:
-        result[region] = edit_volumes.get_largest_connected_component(mask[region])
-    return result
+    return keep_largest_component(mask, connectivity=1, keep_ties=False)
 
 
 def argmax_channels(posteriors: RealArray) -> LabelArray:

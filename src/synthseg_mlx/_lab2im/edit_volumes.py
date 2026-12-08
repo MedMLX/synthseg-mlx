@@ -79,13 +79,10 @@ from typing import Literal, cast, overload
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import gaussian_filter, map_coordinates
-from scipy.ndimage import label as scipy_label
 
 from synthseg_mlx._lab2im import utils
 from synthseg_mlx._typing import (
-    BoolArray,
     DoubleArray,
-    FloatGridApi,
     IndexArray,
     IntArray,
     IntegerGridApi,
@@ -128,17 +125,17 @@ def rescale_volume(volume: RealArray, new_min: float=0, new_max: float=255, min_
 
 
 @overload
-def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, aff: None = None, return_crop_idx: Literal[False] = False, mode: str = "center") -> V: ...
+def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, aff: None = None, return_crop_idx: Literal[False] = False, mode: str = "center", n_dims: int | None = None) -> V: ...
 @overload
-def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, aff: None = None, *, return_crop_idx: Literal[True], mode: str = "center") -> tuple[V, IndexArray]: ...
+def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, aff: None = None, *, return_crop_idx: Literal[True], mode: str = "center", n_dims: int | None = None) -> tuple[V, IndexArray]: ...
 @overload
-def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, *, aff: DoubleArray, return_crop_idx: Literal[False] = False, mode: str = "center") -> tuple[V, DoubleArray]: ...
+def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, *, aff: DoubleArray, return_crop_idx: Literal[False] = False, mode: str = "center", n_dims: int | None = None) -> tuple[V, DoubleArray]: ...
 @overload
-def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, *, aff: DoubleArray, return_crop_idx: Literal[True], mode: str = "center") -> tuple[V, DoubleArray, IndexArray]: ...
+def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, *, aff: DoubleArray, return_crop_idx: Literal[True], mode: str = "center", n_dims: int | None = None) -> tuple[V, DoubleArray, IndexArray]: ...
 @overload
-def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, aff: DoubleArray | None = None, return_crop_idx: bool = False, mode: str = "center") -> V | tuple[RealArray, ...]: ...
+def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, aff: DoubleArray | None = None, return_crop_idx: bool = False, mode: str = "center", n_dims: int | None = None) -> V | tuple[RealArray, ...]: ...
 
-def crop_volume(volume: RealArray, cropping_margin: Size | None=None, cropping_shape: Size | None=None, aff: DoubleArray | None=None, return_crop_idx: bool=False, mode: str='center') -> RealArray | tuple[RealArray, ...]:
+def crop_volume(volume: RealArray, cropping_margin: Size | None=None, cropping_shape: Size | None=None, aff: DoubleArray | None=None, return_crop_idx: bool=False, mode: str='center', n_dims: int | None=None) -> RealArray | tuple[RealArray, ...]:
     """Crop volume by a given margin, or to a given shape.
     :param volume: 2d or 3d numpy array (possibly with multiple channels)
     :param cropping_margin: (optional) margin by which to crop the volume. The cropping margin is applied on both sides.
@@ -162,7 +159,7 @@ def crop_volume(volume: RealArray, cropping_margin: Size | None=None, cropping_s
     # get info
     new_volume = volume.copy()
     vol_shape = new_volume.shape
-    n_dims, _ = utils.get_dims(vol_shape)
+    n_dims, _ = utils.get_dims(vol_shape, n_dims=n_dims)
 
     # find cropping indices
     if cropping_margin is not None:
@@ -172,16 +169,11 @@ def crop_volume(volume: RealArray, cropping_margin: Size | None=None, cropping_s
         max_crop_idx = [vol_shape[i] - cropping_margin[i] if do_cropping[i] else vol_shape[i] for i in range(n_dims)]
     else:
         cropping_shape = cast(list[int], utils.reformat_to_list(cropping_shape, length=n_dims))
-        if mode == 'center':
-            min_crop_idx = np.maximum([int((vol_shape[i] - cropping_shape[i]) / 2) for i in range(n_dims)], 0)
-            max_crop_idx = np.minimum([min_crop_idx[i] + cropping_shape[i] for i in range(n_dims)],
-                                      np.array(vol_shape)[:n_dims])
-        elif mode == 'random':
-            crop_max_val = np.maximum(np.array([vol_shape[i] - cropping_shape[i] for i in range(n_dims)]), 0)
-            min_crop_idx = np.random.randint(0, high=crop_max_val + 1)
-            max_crop_idx = np.minimum(min_crop_idx + np.array(cropping_shape), np.array(vol_shape)[:n_dims])
-        else:
-            raise ValueError('mode should be either "center" or "random", had %s' % mode)
+        if mode != 'center':
+            raise ValueError('mode should be "center", had %s' % mode)
+        min_crop_idx = np.maximum([int((vol_shape[i] - cropping_shape[i]) / 2) for i in range(n_dims)], 0)
+        max_crop_idx = np.minimum([min_crop_idx[i] + cropping_shape[i] for i in range(n_dims)],
+                                  np.array(vol_shape)[:n_dims])
     crop_idx = np.concatenate([np.array(min_crop_idx), np.array(max_crop_idx)])
 
     # crop volume
@@ -240,17 +232,17 @@ def crop_volume_with_idx(volume: RealArray, crop_idx: IndexArray, aff: DoubleArr
 
 
 @overload
-def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, aff: None = None, return_pad_idx: Literal[False] = False) -> V: ...
+def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, aff: None = None, return_pad_idx: Literal[False] = False, n_dims: int | None = None) -> V: ...
 @overload
-def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, aff: None = None, *, return_pad_idx: Literal[True]) -> tuple[V, IndexArray]: ...
+def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, aff: None = None, *, return_pad_idx: Literal[True], n_dims: int | None = None) -> tuple[V, IndexArray]: ...
 @overload
-def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, *, aff: DoubleArray, return_pad_idx: Literal[False] = False) -> tuple[V, DoubleArray]: ...
+def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, *, aff: DoubleArray, return_pad_idx: Literal[False] = False, n_dims: int | None = None) -> tuple[V, DoubleArray]: ...
 @overload
-def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, *, aff: DoubleArray, return_pad_idx: Literal[True]) -> tuple[V, DoubleArray, IndexArray]: ...
+def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, *, aff: DoubleArray, return_pad_idx: Literal[True], n_dims: int | None = None) -> tuple[V, DoubleArray, IndexArray]: ...
 @overload
-def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, aff: DoubleArray | None = None, return_pad_idx: bool = False) -> V | tuple[RealArray, ...]: ...
+def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, aff: DoubleArray | None = None, return_pad_idx: bool = False, n_dims: int | None = None) -> V | tuple[RealArray, ...]: ...
 
-def pad_volume(volume: RealArray, padding_shape: Size, padding_value: float=0, aff: DoubleArray | None=None, return_pad_idx: bool=False) -> RealArray | tuple[RealArray, ...]:
+def pad_volume(volume: RealArray, padding_shape: Size, padding_value: float=0, aff: DoubleArray | None=None, return_pad_idx: bool=False, n_dims: int | None=None) -> RealArray | tuple[RealArray, ...]:
     """Pad volume to a given shape
     :param volume: volume to be padded
     :param padding_shape: shape to pad volume to. Can be a number, a sequence or a 1d numpy array.
@@ -264,7 +256,7 @@ def pad_volume(volume: RealArray, padding_shape: Size, padding_value: float=0, a
     # get info
     new_volume = volume.copy()
     vol_shape = new_volume.shape
-    n_dims, n_channels = utils.get_dims(vol_shape)
+    n_dims, n_channels = utils.get_dims(vol_shape, n_dims=n_dims)
     padding_shape = utils.reformat_to_list(padding_shape, length=n_dims, dtype='int')
 
     # check if need to pad
@@ -317,13 +309,13 @@ def resample_volume(volume: RealArray, aff: DoubleArray, new_vox_size: Resolutio
 
     volume_filt = gaussian_filter(volume, sigmas) if blur else volume
 
+    new_shape = np.ceil(volume_filt.shape * factor).astype(int)
     start = - (factor - 1) / (2 * factor)
     step = 1.0 / factor
-    stop = start + step * np.ceil(volume_filt.shape * factor)
 
-    xi = cast(FloatGridApi, np).arange(start=start[0], stop=stop[0], step=step[0])
-    yi = cast(FloatGridApi, np).arange(start=start[1], stop=stop[1], step=step[1])
-    zi = cast(FloatGridApi, np).arange(start=start[2], stop=stop[2], step=step[2])
+    xi = cast(DoubleArray, start[0] + step[0] * np.arange(new_shape[0], dtype=np.float64))
+    yi = cast(DoubleArray, start[1] + step[1] * np.arange(new_shape[1], dtype=np.float64))
+    zi = cast(DoubleArray, start[2] + step[2] * np.arange(new_shape[2], dtype=np.float64))
     xi[xi < 0] = 0
     yi[yi < 0] = 0
     zi[zi < 0] = 0
@@ -421,12 +413,3 @@ def align_volume_to_ref(volume: RealArray, aff: DoubleArray, aff_ref: DoubleArra
         return new_volume, aff_flo
     else:
         return new_volume
-
-
-def get_largest_connected_component(mask: BoolArray, structure: BoolArray | None=None) -> BoolArray:
-    """Function to get the largest connected component for a given input.
-    :param mask: a 2d or 3d label map of boolean type.
-    :param structure: numpy array defining the connectivity.
-    """
-    components, n_components = scipy_label(mask, structure)
-    return components == np.argmax(np.bincount(components.flat)[1:]) + 1 if n_components > 0 else mask.copy()

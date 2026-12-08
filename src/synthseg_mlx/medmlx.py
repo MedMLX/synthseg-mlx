@@ -10,12 +10,11 @@ Research software: outputs need human review and are not ground truth.
 
 from __future__ import annotations
 
-import csv
 import gzip
 import os
 import shutil
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
@@ -25,17 +24,16 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 from synthseg_mlx._typing import (
     DoubleArray,
     FloatArray,
-    HostArray,
     ImageHeader,
     IndexArray,
     LabelArray,
     NameArray,
-    NiftiApi,
     RealArray,
     Size,
 )
 
 if TYPE_CHECKING:
+    from medmlx_core.volumes import StoredScalar, Volume
     from mlx.core import array as NativeArray
 
     from synthseg_mlx.mlx_model import SynthSegModel
@@ -48,6 +46,7 @@ from medmlx_core.outputs import RunResult as _RunResult
 from medmlx_core.volumes import read_volume, write_volume
 from medmlx_core.weights import model_folder, weights_revision
 
+from synthseg_mlx.label_data import label_names
 from synthseg_mlx.variants import (
     UPSTREAM_REVISION,
     Precision,
@@ -66,109 +65,7 @@ MODEL = {
         "Brain MRI (or CT in Hounsfield units) segmentation with cortical parcellation, "
         "regional volumes and QC scores."
     ),
-    "labels": {
-        "0": "Background",
-        "2": "left cerebral white matter",
-        "3": "left cerebral cortex",
-        "4": "left lateral ventricle",
-        "5": "left inferior lateral ventricle",
-        "7": "left cerebellum white matter",
-        "8": "left cerebellum cortex",
-        "10": "left thalamus",
-        "11": "left caudate",
-        "12": "left putamen",
-        "13": "left pallidum",
-        "14": "3rd ventricle",
-        "15": "4th ventricle",
-        "16": "brain-stem",
-        "17": "left hippocampus",
-        "18": "left amygdala",
-        "24": "csf",
-        "26": "left accumbens area",
-        "28": "left ventral DC",
-        "41": "right cerebral white matter",
-        "42": "right cerebral cortex",
-        "43": "right lateral ventricle",
-        "44": "right inferior lateral ventricle",
-        "46": "right cerebellum white matter",
-        "47": "right cerebellum cortex",
-        "49": "right thalamus",
-        "50": "right caudate",
-        "51": "right putamen",
-        "52": "right pallidum",
-        "53": "right hippocampus",
-        "54": "right amygdala",
-        "58": "right accumbens area",
-        "60": "right ventral DC",
-        "1001": "ctx-lh-bankssts",
-        "1002": "ctx-lh-caudalanteriorcingulate",
-        "1003": "ctx-lh-caudalmiddlefrontal",
-        "1005": "ctx-lh-cuneus",
-        "1006": "ctx-lh-entorhinal",
-        "1007": "ctx-lh-fusiform",
-        "1008": "ctx-lh-inferiorparietal",
-        "1009": "ctx-lh-inferiortemporal",
-        "1010": "ctx-lh-isthmuscingulate",
-        "1011": "ctx-lh-lateraloccipital",
-        "1012": "ctx-lh-lateralorbitofrontal",
-        "1013": "ctx-lh-lingual",
-        "1014": "ctx-lh-medialorbitofrontal",
-        "1015": "ctx-lh-middletemporal",
-        "1016": "ctx-lh-parahippocampal",
-        "1017": "ctx-lh-paracentral",
-        "1018": "ctx-lh-parsopercularis",
-        "1019": "ctx-lh-parsorbitalis",
-        "1020": "ctx-lh-parstriangularis",
-        "1021": "ctx-lh-pericalcarine",
-        "1022": "ctx-lh-postcentral",
-        "1023": "ctx-lh-posteriorcingulate",
-        "1024": "ctx-lh-precentral",
-        "1025": "ctx-lh-precuneus",
-        "1026": "ctx-lh-rostralanteriorcingulate",
-        "1027": "ctx-lh-rostralmiddlefrontal",
-        "1028": "ctx-lh-superiorfrontal",
-        "1029": "ctx-lh-superiorparietal",
-        "1030": "ctx-lh-superiortemporal",
-        "1031": "ctx-lh-supramarginal",
-        "1032": "ctx-lh-frontalpole",
-        "1033": "ctx-lh-temporalpole",
-        "1034": "ctx-lh-transversetemporal",
-        "1035": "ctx-lh-insula",
-        "2001": "ctx-rh-bankssts",
-        "2002": "ctx-rh-caudalanteriorcingulate",
-        "2003": "ctx-rh-caudalmiddlefrontal",
-        "2005": "ctx-rh-cuneus",
-        "2006": "ctx-rh-entorhinal",
-        "2007": "ctx-rh-fusiform",
-        "2008": "ctx-rh-inferiorparietal",
-        "2009": "ctx-rh-inferiortemporal",
-        "2010": "ctx-rh-isthmuscingulate",
-        "2011": "ctx-rh-lateraloccipital",
-        "2012": "ctx-rh-lateralorbitofrontal",
-        "2013": "ctx-rh-lingual",
-        "2014": "ctx-rh-medialorbitofrontal",
-        "2015": "ctx-rh-middletemporal",
-        "2016": "ctx-rh-parahippocampal",
-        "2017": "ctx-rh-paracentral",
-        "2018": "ctx-rh-parsopercularis",
-        "2019": "ctx-rh-parsorbitalis",
-        "2020": "ctx-rh-parstriangularis",
-        "2021": "ctx-rh-pericalcarine",
-        "2022": "ctx-rh-postcentral",
-        "2023": "ctx-rh-posteriorcingulate",
-        "2024": "ctx-rh-precentral",
-        "2025": "ctx-rh-precuneus",
-        "2026": "ctx-rh-rostralanteriorcingulate",
-        "2027": "ctx-rh-rostralmiddlefrontal",
-        "2028": "ctx-rh-superiorfrontal",
-        "2029": "ctx-rh-superiorparietal",
-        "2030": "ctx-rh-superiortemporal",
-        "2031": "ctx-rh-supramarginal",
-        "2032": "ctx-rh-frontalpole",
-        "2033": "ctx-rh-temporalpole",
-        "2034": "ctx-rh-transversetemporal",
-        "2035": "ctx-rh-insula",
-    },
+    "labels": {str(value): name for value, name in label_names().items()},
 }
 
 # Source revision recorded for the standard variant (the code extracted into this
@@ -226,7 +123,7 @@ class RuntimeFacts(TypedDict):
 
 
 class OutputDetails(TypedDict):
-    """Facts read back from the written files by ``_check_outputs``.
+    """Facts validated from the run outputs.
 
     ``grid`` is ``synthseg_1mm`` when the image was resampled and ``input`` otherwise;
     ``affine`` and ``shape`` are the mask's; ``voxel_counts`` are keyed by label name.
@@ -304,6 +201,7 @@ class _PreparedImage:
     pad_indices: IndexArray
     crop_indices: IndexArray | None
     header: ImageHeader
+    resampled: bool
 
 
 def _move_from(staged: Path) -> Callable[[Path], None]:
@@ -422,23 +320,23 @@ def run(
         raise InvalidInputError("SynthSeg input must be a .nii or .nii.gz file")
     paths = output_targets(output_dir, OUTPUT_FILES, overwrite=overwrite, inputs=[image])
     output = paths["mask"].parent
-    _validate_image(image)
+    source = _validate_image(image)
     # Every argument is checked; only now may the weights be downloaded.
     models_dir = model_folder("synthseg", weights_path)
     _require_weight_files(models_dir, variant, parc=parc)
     output.mkdir(parents=True, exist_ok=True)
 
     # Stage privately because the CSV and image writers follow links when opening paths.
-    # Fresh files matter: the CSV writer appends, and _check_outputs treats an existing
-    # resampled_input as proof that resampling ran.
+    # Fresh files matter: the CSV writer appends.
     written = [
         role for role in OUTPUT_FILES if role not in _OPTIONAL_OUTPUT_ROLES or save_posteriors
     ]
     with TemporaryDirectory(prefix=".synthseg-", dir=output) as staging_dir:
         partial = {role: Path(staging_dir) / name for role, name in OUTPUT_FILES.items()}
         try:
-            runtime = _execute(
+            runtime, details = _execute(
                 image,
+                source,
                 models_dir,
                 partial,
                 ct=ct,
@@ -455,7 +353,6 @@ def run(
                     f"SynthSeg cannot preprocess {image.name}: {exc}"
                 ) from exc
             raise
-        details = _check_outputs(image, partial, variant=variant, save_posteriors=save_posteriors)
         # The checked files move into publish's staging; a stale posteriors file goes.
         publish(
             {paths[role]: _move_from(partial[role]) for role in written},
@@ -571,8 +468,8 @@ def _require_weight_files(
         ) from exc
 
 
-def _validate_image(image: Path) -> None:
-    """Check image values and the millimeter geometry used for processing and volumes."""
+def _validate_image(image: Path) -> Volume[StoredScalar]:
+    """Read once and check intensities and millimeter geometry."""
 
     volume = read_volume(image, dtype=None)
     data = volume.data
@@ -590,10 +487,12 @@ def _validate_image(image: Path) -> None:
     directions = volume.affine[:3, :3] / affine_spacing
     if not np.allclose(directions.T @ directions, np.eye(3), rtol=0.0, atol=1e-5):
         raise InvalidInputError("SynthSeg does not support sheared NIfTI geometry")
+    return volume
 
 
 def _execute(
     image: Path,
+    source: Volume[StoredScalar],
     models_dir: Path,
     paths: dict[str, Path],
     *,
@@ -603,7 +502,7 @@ def _execute(
     parc: bool = True,
     save_posteriors: bool = False,
     precision: Precision = "source-fp32",
-) -> RuntimeFacts:
+) -> tuple[RuntimeFacts, OutputDetails]:
     """Run the selected segmentation, parcellation and QC graphs natively in MLX."""
 
     from medmlx_core.runtime import (
@@ -618,7 +517,7 @@ def _execute(
     labels = select_labels(variant, parc=parc)
     mlxc.reset_peak_memory()
     prepared_started = time.perf_counter()
-    prepared = _prepare_image(image, paths["resampled_input"], ct=ct, crop=crop)
+    prepared = _prepare_image(source, paths["resampled_input"], ct=ct, crop=crop)
     preprocessing_seconds = time.perf_counter() - prepared_started
     loaded_started = time.perf_counter()
     model = _load_model(
@@ -632,9 +531,11 @@ def _execute(
     peak_memory_bytes = mlxc.get_peak_memory()
     postprocess_started = time.perf_counter()
     posteriors_path = paths["posteriors"] if save_posteriors else None
-    _write_prediction(image, paths, prepared, labels, predictions, variant, parc, posteriors_path)
+    details = _write_prediction(
+        image, source, paths, prepared, labels, predictions, variant, parc, posteriors_path
+    )
     postprocessing_seconds = time.perf_counter() - postprocess_started
-    return {
+    runtime: RuntimeFacts = {
         "backend": "mlx",
         "mlx": version("mlx"),
         "numpy": np.__version__,
@@ -651,30 +552,39 @@ def _execute(
         "postprocessing_seconds": round(postprocessing_seconds, 6),
         "peak_memory_bytes": peak_memory_bytes,
     }
+    return runtime, details
 
 
 def _prepare_image(
-    image: Path, resampled_path: Path, *, ct: bool, crop: Size | None = None
+    source: Volume[StoredScalar],
+    resampled_path: Path,
+    *,
+    ct: bool,
+    crop: Size | None = None,
 ) -> _PreparedImage:
-    """Load ``image`` and preprocess it; a resampled copy, if made, goes to ``resampled_path``."""
+    """Preprocess ``source``; a resampled copy, if made, goes to ``resampled_path``."""
 
     from synthseg_mlx._lab2im import utils
     from synthseg_mlx.processing import preprocess
 
-    loaded, _, _, _, _, header, _ = utils.get_volume_info(str(image), True)
+    loaded = np.asarray(source.data, dtype=np.float64)
     # read_volume gives the affine and voxel sizes in millimeters, converting meter and
     # micron headers; the written files carry them with a millimeter spatial unit.
-    geometry = read_volume(image, dtype=None)
-    affine = geometry.affine
-    resolution = np.array(geometry.zooms)
-    if int(geometry.header["xyzt_units"]) & 0x07 in (1, 3):
+    affine = source.affine
+    resolution = np.array(source.zooms)
+    header = cast(ImageHeader, source.header)
+    if int(source.header["xyzt_units"]) & 0x07 in (1, 3):
         header = header.copy()
-        header.set_zooms(geometry.zooms)
+        header.set_zooms(source.zooms)
         header.set_xyzt_units("mm", header.get_xyzt_units()[1])
 
-    def save_resampled(resampled: RealArray, resampled_affine: DoubleArray) -> None:
+    resampled = False
+
+    def save_resampled(resampled_data: RealArray, resampled_affine: DoubleArray) -> None:
         """Write the prepared image and affine when resampling occurred."""
-        utils.save_volume(resampled, resampled_affine, header, str(resampled_path))
+        nonlocal resampled
+        resampled = True
+        utils.save_volume(resampled_data, resampled_affine, header, str(resampled_path))
 
     # Upstream's CLI sets min_pad to the crop size when --crop is given, and to
     # 128 otherwise (SynthSeg_predict.py / predict_synthseg.py).
@@ -687,7 +597,9 @@ def _prepare_image(
         min_pad=crop if crop is not None else _MIN_PAD,
         on_resample=save_resampled,
     )
-    return _PreparedImage(network_input, affine, resolution, shape, pad_idx, crop_idx, header)
+    return _PreparedImage(
+        network_input, affine, resolution, shape, pad_idx, crop_idx, header, resampled
+    )
 
 
 def _load_model(
@@ -759,6 +671,7 @@ def _write_tables(
 
 def _write_prediction(
     image: Path,
+    source: Volume[StoredScalar],
     paths: dict[str, Path],
     prepared: _PreparedImage,
     labels: LabelSelection,
@@ -766,10 +679,11 @@ def _write_prediction(
     variant: SynthSegVariant,
     parc: bool = True,
     posteriors_path: Path | None = None,
-) -> None:
-    """Postprocess the network outputs and write the mask, optional posteriors and tables."""
+) -> OutputDetails:
+    """Postprocess, validate in memory, and write the mask, optional posteriors and tables."""
 
     from synthseg_mlx._lab2im import utils
+    from synthseg_mlx.labels import csv_header
     from synthseg_mlx.mlx_engine import qc_scores
     from synthseg_mlx.mlx_postprocess import postprocess_mlx
 
@@ -791,24 +705,81 @@ def _write_prediction(
         v1=variant.v1,
         return_posteriors=posteriors_path is not None,
     )
-    utils.save_volume(mask, prepared.affine, prepared.header, str(paths["mask"]), dtype="int32")
+    if not np.isfinite(mask).all() or not np.any(mask) or not np.equal(mask, np.round(mask)).all():
+        raise ModelExecutionError("SynthSeg wrote an empty or invalid label map")
+    names = label_names(v1=variant.v1)
+    values, counts = np.unique(mask, return_counts=True)
+    if not set(int(value) for value in values).issubset(names):
+        raise ModelExecutionError("SynthSeg wrote labels outside its declared parcellation")
+
+    if not prepared.resampled:
+        if source.data.shape != mask.shape or not np.allclose(
+            source.affine, prepared.affine, atol=1e-4
+        ):
+            raise ModelExecutionError("SynthSeg did not write the matching resampled image")
+        if int(source.header["xyzt_units"]) & 0x07 in (1, 3):
+            write_volume(
+                paths["resampled_input"], source.data, source.affine, dtype=source.data.dtype.type
+            )
+        else:
+            copy_nifti(image, paths["resampled_input"])
+
     if posteriors_path is not None:
+        if (
+            posteriors is None
+            or posteriors.shape[:3] != mask.shape
+            or posteriors.ndim != 4
+            or posteriors.dtype != np.dtype("float32")
+            or not np.isfinite(posteriors).all()
+            or not np.allclose(np.sum(posteriors, axis=-1), 1.0, atol=1e-3)
+        ):
+            raise ModelExecutionError("SynthSeg wrote invalid posteriors")
         utils.save_volume(
-            cast(RealArray, posteriors),
+            posteriors,
             prepared.affine,
             prepared.header,
             str(posteriors_path),
             dtype="float32",
         )
-    subject = image.name.replace(".nii.gz", "")
-    quality_scores = cast(FloatArray, np.array(quality))
+
+    utils.save_volume(mask, prepared.affine, prepared.header, str(paths["mask"]), dtype="int32")
+
+    quality_scores = qc_scores(cast(FloatArray, np.array(quality)), **options)
+    if not np.isfinite(volumes).all():
+        raise ModelExecutionError("SynthSeg wrote invalid volumes")
+    if not np.isfinite(quality_scores).all():
+        raise ModelExecutionError("SynthSeg wrote invalid qc_scores")
+
+    subject = image.name.removesuffix(".gz").removesuffix(".nii")
+    volume_texts = [str(value) for value in volumes]
+    qc_texts = [f"{value:.4f}" for value in quality_scores]
     _write_tables(
         paths,
         labels,
         variant,
-        volumes_row=[subject, *(str(value) for value in volumes)],
-        qc_row=[subject, *(f"{value:.4f}" for value in qc_scores(quality_scores, **options))],
+        volumes_row=[subject, *volume_texts],
+        qc_row=[subject, *qc_texts],
     )
+    volume_columns = csv_header(
+        labels.volume_labels, labels.volume_names, last_first=not variant.v1
+    )
+    qc_columns = csv_header(labels.qc, labels.qc_names)
+    return {
+        "labels": [{"value": value, "name": name} for value, name in sorted(names.items())],
+        "voxel_counts": {
+            names[int(value)]: int(count) for value, count in zip(values, counts, strict=True)
+        },
+        "shape": [int(size) for size in mask.shape],
+        "dtype": "int32",
+        "affine": cast(list[list[float]], np.asarray(prepared.affine, dtype=float).tolist()),
+        "grid": "synthseg_1mm" if prepared.resampled else "input",
+        "volumes_mm3": {
+            name: float(text) for name, text in zip(volume_columns, volume_texts, strict=True)
+        },
+        "qc_scores": {
+            name: float(text) for name, text in zip(qc_columns, qc_texts, strict=True)
+        },
+    }
 
 
 def select_labels(
@@ -822,12 +793,11 @@ def select_labels(
     (label ``max + 1``) is added unless v1.
     """
 
-    from synthseg_mlx._lab2im import utils
     from synthseg_mlx.label_data import load_label_data
     from synthseg_mlx.labels import get_flip_indices
 
     data = load_label_data(v1=variant.v1)
-    segmentation, _ = utils.get_list_labels(label_list=data["segmentation"])
+    segmentation = data["segmentation"].astype(np.int32, copy=False)
     if variant.fast:
         segmentation, unique_indices = np.unique(segmentation, return_index=True)
         flip_indices = np.array([], dtype=np.int32)
@@ -836,17 +806,13 @@ def select_labels(
             segmentation,
             variant.neutral_labels,
         )
-    segmentation_names = utils.load_array_if_path(data["segmentation_names"])[unique_indices]
-    topology_classes = utils.load_array_if_path(data["topology_classes"], load_as_numpy=True)[
-        unique_indices
-    ]
+    segmentation_names = data["segmentation_names"][unique_indices]
+    topology_classes = data["topology_classes"][unique_indices]
     parcellation, parcellation_indices = np.unique(
-        utils.get_list_labels(label_list=data["parcellation"])[0],
+        data["parcellation"].astype(np.int32, copy=False),
         return_index=True,
     )
-    parcellation_names = utils.load_array_if_path(data["parcellation_names"])[parcellation_indices][
-        1:
-    ]
+    parcellation_names = data["parcellation_names"][parcellation_indices][1:]
     if parc:
         volume_labels = np.concatenate((segmentation, parcellation[1:]))
         volume_names = np.concatenate((segmentation_names, parcellation_names))
@@ -856,8 +822,8 @@ def select_labels(
     if not variant.v1:
         volume_labels = np.concatenate((volume_labels, np.array([np.max(volume_labels + 1)])))
         volume_names = np.concatenate((volume_names, np.array(["total intracranial"])))
-    qc = utils.get_list_labels(label_list=data["qc"])[0][unique_indices]
-    qc_names = utils.load_array_if_path(data["qc_names"])[unique_indices]
+    qc = data["qc"].astype(np.int32, copy=False)[unique_indices]
+    qc_names = data["qc_names"][unique_indices]
     return LabelSelection(
         segmentation=np.asarray(segmentation),
         segmentation_names=np.asarray(segmentation_names),
@@ -876,104 +842,6 @@ def denoiser_labels() -> LabelArray:
     from synthseg_mlx.label_data import load_label_data
 
     return np.unique(load_label_data(robust=True)["denoiser"])
-
-
-def label_names(*, v1: bool = False) -> dict[int, str]:
-    """Map every segmentation and parcellation label value to its name."""
-
-    from synthseg_mlx.label_data import load_label_data
-
-    data = load_label_data(v1=v1)
-    names: dict[int, str] = {}
-    for prefix in ("segmentation", "parcellation"):
-        values = cast(IndexArray, cast(Mapping[str, HostArray], data)[prefix])
-        labels = cast(NameArray, cast(Mapping[str, HostArray], data)[f"{prefix}_names"])
-        names.update({int(value): str(name) for value, name in zip(values, labels, strict=True)})
-    return names
-
-
-def _check_outputs(
-    image: Path,
-    paths: dict[str, Path],
-    *,
-    variant: SynthSegVariant = SynthSegVariant.STANDARD,
-    save_posteriors: bool = False,
-) -> OutputDetails:
-    """Validate the written files and collect the ``details`` facts (labels, grid, tables)."""
-
-    import nibabel as nib_runtime
-
-    nib = cast(NiftiApi, nib_runtime)
-
-    if not paths["mask"].is_file():
-        raise ModelExecutionError("SynthSeg did not write a mask")
-    mask = nib.load(str(paths["mask"]))
-    labels = cast(RealArray, np.asanyarray(mask.dataobj))
-    if (
-        not np.isfinite(labels).all()
-        or not np.any(labels)
-        or not np.equal(labels, np.round(labels)).all()
-    ):
-        raise ModelExecutionError("SynthSeg wrote an empty or invalid label map")
-    names = label_names(v1=variant.v1)
-    if not set(np.unique(labels)).issubset(names):
-        raise ModelExecutionError("SynthSeg wrote labels outside its declared parcellation")
-    resampled = paths["resampled_input"].is_file()
-    if not resampled:
-        source = read_volume(image, dtype=None)
-        if source.data.shape != mask.shape or not np.allclose(
-            source.affine, mask.affine, atol=1e-4
-        ):
-            raise ModelExecutionError("SynthSeg did not write the matching resampled image")
-        # Upstream omits this image when resampling is unnecessary. A meter or micron
-        # source is rewritten in millimeters to match the mask; others are copied.
-        if int(source.header["xyzt_units"]) & 0x07 in (1, 3):
-            write_volume(
-                paths["resampled_input"], source.data, source.affine, dtype=source.data.dtype.type
-            )
-        else:
-            copy_nifti(image, paths["resampled_input"])
-    reference = nib.load(str(paths["resampled_input"]))
-    if reference.shape != mask.shape or not np.allclose(reference.affine, mask.affine, atol=1e-4):
-        raise ModelExecutionError("SynthSeg mask and resampled image have different grids")
-    if save_posteriors:
-        if not paths["posteriors"].is_file():
-            raise ModelExecutionError("SynthSeg did not write posteriors")
-        posteriors_image = nib.load(str(paths["posteriors"]))
-        posteriors = cast(RealArray, np.asanyarray(posteriors_image.dataobj))
-        if (
-            posteriors.shape[:3] != mask.shape
-            or posteriors.ndim != 4
-            or posteriors_image.get_data_dtype() != np.dtype("float32")
-            or not np.allclose(posteriors_image.affine, mask.affine, atol=1e-4)
-            or not np.isfinite(posteriors).all()
-            or not np.allclose(np.sum(posteriors, axis=-1), 1.0, atol=1e-3)
-        ):
-            raise ModelExecutionError("SynthSeg wrote invalid posteriors")
-    tables: dict[str, dict[str, float]] = {}
-    for role in ("volumes", "qc_scores"):
-        with paths[role].open(newline="", encoding="utf-8") as file:
-            rows = list(csv.reader(file))
-        if len(rows) != 2 or len(rows[0]) != len(rows[1]):
-            raise ModelExecutionError(f"SynthSeg did not write one complete {role} row")
-        if not np.isfinite(np.asarray(rows[1][1:], dtype=float)).all():
-            raise ModelExecutionError(f"SynthSeg wrote invalid {role}")
-        tables[role] = {
-            name: float(value) for name, value in zip(rows[0][1:], rows[1][1:], strict=True)
-        }
-    values, counts = np.unique(labels, return_counts=True)
-    return {
-        "labels": [{"value": value, "name": name} for value, name in sorted(names.items())],
-        "voxel_counts": {
-            names[int(value)]: int(count) for value, count in zip(values, counts, strict=True)
-        },
-        "shape": [int(size) for size in mask.shape],
-        "dtype": str(mask.get_data_dtype()),
-        "affine": cast(list[list[float]], np.asarray(mask.affine, dtype=float).tolist()),
-        "grid": "synthseg_1mm" if resampled else "input",
-        "volumes_mm3": tables["volumes"],
-        "qc_scores": tables["qc_scores"],
-    }
 
 
 def copy_nifti(source: Path, destination: Path) -> None:

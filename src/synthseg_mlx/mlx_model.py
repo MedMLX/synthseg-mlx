@@ -15,14 +15,22 @@ if TYPE_CHECKING:
     from medmlx_core.compensated import CompensatedFloat32Operators
     from mlx.core import array as NativeArray
     from mlx.nn.layers.base import Module as NativeModule
+    from mlx.nn.layers.base import ParameterTree
     from mlx.nn.layers.convolution import Conv3d as NativeConv3d
 
 import numpy as np
-from medmlx_core.errors import ModelExecutionError
-from medmlx_core.nax_conv import PackedWeightCache, nax_available, nax_conv3d, nax_conv3d_beneficial
+from medmlx_core.errors import AssetNotReadyError, ModelExecutionError
+from medmlx_core.nax_conv import (
+    NAX_MMA_HEADER,
+    PackedWeightCache,
+    nax_available,
+    nax_conv3d,
+    nax_conv3d_beneficial,
+)
 from medmlx_core.runtime import import_mlx
 from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_conv3d_eligible
 from medmlx_core.typing import ArrayLayer, MlxRuntime, NeuralRuntime
+from medmlx_core.weights import load_tensors
 
 from synthseg_mlx._typing import IndexArray
 from synthseg_mlx.variants import Precision, SynthSegVariant, parse_variant
@@ -62,19 +70,36 @@ def _defer(value: NativeArray) -> NativeArray:
     return value
 
 
+_PREDICT_CACHE_LIMIT = 512 << 20
+
+
+def _parameter_shapes(tree: ParameterTree, prefix: str = "") -> dict[str, tuple[int, ...]]:
+    """Collect ``name -> shape`` mapping for every tensor in a parameter tree."""
+    shapes: dict[str, tuple[int, ...]] = {}
+    if isinstance(tree, dict):
+        for key, value in tree.items():
+            name = f"{prefix}.{key}" if prefix else key
+            shapes.update(_parameter_shapes(value, name))
+    elif isinstance(tree, list):
+        for index, value in enumerate(tree):
+            shapes.update(_parameter_shapes(value, f"{prefix}.{index}" if prefix else str(index)))
+    else:
+        shapes[prefix] = tuple(int(dim) for dim in tree.shape)
+    return shapes
+
+
 def load_safetensors(module: NativeModule, path: str | Path) -> None:
     """Load native parameters and require finite float32 values and matching shapes."""
+    shapes = _parameter_shapes(module.parameters())
     try:
-        # An explicit format also supports Hub-cache symlinks to extensionless blobs.
-        weights = mx.load(str(path), format="safetensors")
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise ModelExecutionError(f"Cannot read SynthSeg safetensors {path}: {exc}") from exc
-    if any(value.dtype != mx.float32 for value in weights.values()):
-        raise ModelExecutionError(f"SynthSeg safetensors {path} must contain float32 tensors")
-    finite = [mx.all(mx.isfinite(value)) for value in weights.values()]
-    mx.eval(*finite)
-    if not all(bool(value.item()) for value in finite):
-        raise ModelExecutionError(f"SynthSeg safetensors {path} contains non-finite values")
+        weights = load_tensors(
+            Path(path),
+            model_id="synthseg",
+            label="SynthSeg",
+            shapes=shapes,
+        )
+    except AssetNotReadyError as exc:
+        raise ModelExecutionError(str(exc)) from exc
     try:
         module.load_weights(list(weights.items()), strict=True)
     except ValueError as exc:
@@ -120,17 +145,16 @@ class FastConv3d(nn.Conv3d):
         super().__init__(inputs, outputs, kernel, padding=kernel // 2)
         self._packed_cache = packed_cache
         self._fp16 = fp16
-        self._fp16_pair: tuple[int, int, NativeArray, NativeArray] | None = None
+        self._fp16_pair: tuple[NativeArray, NativeArray, NativeArray, NativeArray] | None = None
 
     def _fp16_params(self) -> tuple[NativeArray, NativeArray]:
-        """Cache FP16 weight and bias casts keyed by current parameter identities."""
-        weight_id, bias_id = id(self.weight), id(self.bias)
+        """Cache FP16 weight and bias casts keyed by current parameter objects."""
         cached = self._fp16_pair
-        if cached is not None and cached[0] == weight_id and cached[1] == bias_id:
+        if cached is not None and cached[0] is self.weight and cached[1] is self.bias:
             return cached[2], cached[3]
         weight_fp16 = self.weight.astype(mx.float16)
         bias_fp16 = self.bias.astype(mx.float16)
-        self._fp16_pair = (weight_id, bias_id, weight_fp16, bias_fp16)
+        self._fp16_pair = (self.weight, self.bias, weight_fp16, bias_fp16)
         return weight_fp16, bias_fp16
 
     def __call__(self, values: NativeArray) -> NativeArray:
@@ -139,16 +163,19 @@ class FastConv3d(nn.Conv3d):
         in_channels = int(values.shape[-1])
         out_channels = int(self.weight.shape[0])
         if self._fp16:
+            keep_fp16 = values.dtype == mx.float16
+            values_fp16 = values if keep_fp16 else values.astype(mx.float16)
             weight_fp16, bias_fp16 = self._fp16_params()
             if nax_available(mx) and nax_conv3d_beneficial(
                 spatial, in_channels, out_channels, dtype_bits=16
             ):
-                packed = self._packed_cache.get(weight_fp16, layout="ndhwc", mx=mx)
-                return nax_conv3d(
-                    values.astype(mx.float16), packed, bias_fp16, layout="ndhwc", mx=mx
-                ).astype(mx.float32)
-            conv_out = mx.conv3d(values.astype(mx.float16), weight_fp16, padding=1) + bias_fp16
-            return conv_out.astype(mx.float32)
+                packed = self._packed_cache.get(
+                    self.weight, layout="ndhwc", dtype=mx.float16, mx=mx
+                )
+                out = nax_conv3d(values_fp16, packed, bias_fp16, layout="ndhwc", mx=mx)
+            else:
+                out = mx.conv3d(values_fp16, weight_fp16, padding=1) + bias_fp16
+            return out if keep_fp16 else out.astype(mx.float32)
         if in_channels == 1 and small_channel_conv3d_eligible(
             values, self.weight, layout="ndhwc"
         ):
@@ -163,6 +190,267 @@ class FastConv3d(nn.Conv3d):
         ):
             return small_channel_conv3d(values, self.weight, self.bias, layout="ndhwc", mx=mx)
         return super().__call__(values)
+
+
+_nax5_pack_kernel = mx.fast.metal_kernel(
+    name="synthseg_nax5_pack",
+    input_names=["x", "dims"],
+    output_names=["out"],
+    source="""
+const uint D0 = dims[0], DF = dims[1], H = dims[2], W = dims[3], Q = dims[4], ROWS = dims[5];
+const uint line = threadgroup_position_in_grid.x, c0 = threadgroup_position_in_grid.y * CB;
+const uint b = threadgroup_position_in_grid.z, tid = thread_position_in_threadgroup.x;
+const uint d = line / (H + 4), h = line % (H + 4);
+const int g = int(D0 + d) - 2;
+const bool interior = g >= 0 && g < int(DF) && h >= 2 && h <= H + 1;
+constexpr uint XC = 2 * C;
+const ulong in_line = (ulong(b * DF + uint(max(g, 0))) * H + (h >= 2 ? h - 2 : 0)) * W * CIN;
+const ulong out_line = (ulong(b) * ROWS + line * Q) * XC + c0;
+for (uint e = tid; e < Q * (CB / 8); e += TG) {
+  const uint j = e / (CB / 8), cv = (e % (CB / 8)) * 8;
+  vec<half, 8> v = vec<half, 8>(0), v_lo = vec<half, 8>(0);
+  if (interior && j >= 2 && j <= W + 1) {
+    const ulong in_pos = in_line + ulong(j - 2) * CIN + c0 + cv;
+    for (short k = 0; k < 8; k++) {
+      const uint ch = c0 + cv + k;
+      float y = (ch < CIN) ? float(x[in_pos + k]) : 0.0f;
+      const half hi = half(y);
+      v[k] = hi;
+      v_lo[k] = half((y - float(hi)) * 2048.0f);
+    }
+  }
+  device half* row = out + out_line + ulong(j) * XC + cv;
+  *reinterpret_cast<device vec<half, 8>*>(row) = v;
+  *reinterpret_cast<device vec<half, 8>*>(row + C) = v_lo;
+}
+""",
+)
+
+_nax5_conv_kernel = mx.fast.metal_kernel(
+    name="synthseg_nax5_conv",
+    input_names=["x", "w", "bias", "dims"],
+    output_names=["out"],
+    source="""
+const uint D = dims[0], H = dims[1], W = dims[2], P = dims[3], Q = dims[4], ROWS = dims[5];
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint qid = lane >> 2;
+const uint fm = (qid & 4) | ((lane >> 1) & 3);
+const uint fn = ((qid & 2) | (lane & 1)) * 4;
+const uint zb = threadgroup_position_in_grid.z;
+const uint b = zb;
+const uint row0 = threadgroup_position_in_grid.y * (WM * 32) + (sg / WN) * 32;
+const uint col0 = threadgroup_position_in_grid.x * (WN * TN) + (sg % WN) * TN;
+const uint S = D * H * W;
+constexpr uint XC = 2 * C;
+constexpr ulong WLO = ulong(125 * C) * O;
+const device half* xb = x + ulong(b) * ROWS * XC;
+const device half* a[4];
+for (short i = 0; i < 4; i++) {
+  const uint v = min(row0 + fm + i * 8, S - 1);
+  const uint row = (v / (H * W)) * P + ((v / W) % H) * Q + (v % W);
+  a[i] = xb + ulong(row) * XC + fn;
+}
+const device half *a0 = a[0], *a1 = a[1], *a2 = a[2], *a3 = a[3];
+facc c00 = facc(0), c01 = facc(0), c10 = facc(0), c11 = facc(0);
+facc l00 = facc(0), l01 = facc(0), l10 = facc(0), l11 = facc(0);
+for (uint tap = 0; tap < 125; tap++) {
+  const uint offset = ((tap / 25) * P + ((tap / 5) % 5) * Q + (tap % 5)) * XC;
+  const device half* bw = w + ulong(tap * C + fm) * O + col0 + fn;
+  for (uint k = 0; k < C; k += 16) {
+    const hfrag fb0 = load_frag(bw + ulong(k) * O, O);
+    const hfrag fb1 = TN == 32 ? load_frag(bw + ulong(k) * O + 16, O) : hfrag(0);
+    const half4 v0 = *reinterpret_cast<const device half4*>(a0 + offset + k);
+    const half4 v1 = *reinterpret_cast<const device half4*>(a1 + offset + k);
+    const half4 v2 = *reinterpret_cast<const device half4*>(a2 + offset + k);
+    const half4 v3 = *reinterpret_cast<const device half4*>(a3 + offset + k);
+    const hfrag f0 = hfrag(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+    const hfrag f1 = hfrag(v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w);
+    if (TN == 32) { mma_16x32x16(c00, c01, f0, fb0, fb1); mma_16x32x16(c10, c11, f1, fb0, fb1); }
+    else { mma_32x16x16(c00, c10, f0, f1, fb0); }
+    const hfrag lb0 = load_frag(bw + WLO + ulong(k) * O, O);
+    const hfrag lb1 = TN == 32 ? load_frag(bw + WLO + ulong(k) * O + 16, O) : hfrag(0);
+    const half4 u0 = *reinterpret_cast<const device half4*>(a0 + offset + C + k);
+    const half4 u1 = *reinterpret_cast<const device half4*>(a1 + offset + C + k);
+    const half4 u2 = *reinterpret_cast<const device half4*>(a2 + offset + C + k);
+    const half4 u3 = *reinterpret_cast<const device half4*>(a3 + offset + C + k);
+    const hfrag g0 = hfrag(u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w);
+    const hfrag g1 = hfrag(u2.x, u2.y, u2.z, u2.w, u3.x, u3.y, u3.z, u3.w);
+    if (TN == 32) {
+      mma_16x32x16(l00, l01, f0, lb0, lb1); mma_16x32x16(l10, l11, f1, lb0, lb1);
+      mma_16x32x16(l00, l01, g0, fb0, fb1); mma_16x32x16(l10, l11, g1, fb0, fb1);
+    } else {
+      mma_32x16x16(l00, l10, f0, f1, lb0); mma_32x16x16(l00, l10, g0, g1, fb0);
+    }
+  }
+}
+for (short i = 0; i < 4; i++) {
+  const uint v = row0 + fm + i * 8;
+  if (v >= S) continue;
+  const thread facc& lo = i < 2 ? c00 : c10;
+  const thread facc& hi = i < 2 ? c01 : c11;
+  const thread facc& lo_s = i < 2 ? l00 : l10;
+  const thread facc& hi_s = i < 2 ? l01 : l11;
+  const ulong index = (ulong(b) * S + v) * OUT + col0 + fn;
+  for (short j = 0; j < 4; j++) {
+    for (short half_index = 0; half_index < TN / 16; half_index++) {
+      const uint col = col0 + half_index * 16 + fn + j;
+      if (OUT != O && col >= OUT) continue;
+      float sum = (half_index == 0 ? lo : hi)[(i % 2) * 4 + j]
+                + (half_index == 0 ? lo_s : hi_s)[(i % 2) * 4 + j] * (1.0f / 2048.0f);
+      out[index + half_index * 16 + j] = sum + float(bias[col]);
+    }
+  }
+}
+""",
+        header=NAX_MMA_HEADER,
+)
+
+
+def _pack_nax5_weight(weight: NativeArray) -> tuple[NativeArray, int, int]:
+    """Pad channels to NAX alignment and split float32 5x5x5 taps into hi/lo float16 planes."""
+    torch_w = mx.transpose(weight, (0, 4, 1, 2, 3))
+    out_channels, in_channels = int(torch_w.shape[0]), int(torch_w.shape[1])
+    out_pad = (
+        16 - out_channels
+        if out_channels <= 16
+        else (0 if out_channels == 48 else -out_channels % 32)
+    )
+    padded = mx.pad(torch_w, [(0, out_pad), (0, -in_channels % 16), (0, 0), (0, 0), (0, 0)])
+    o_pad, c_pad = int(padded.shape[0]), int(padded.shape[1])
+    taps = mx.reshape(mx.transpose(padded, (2, 3, 4, 1, 0)), (125 * c_pad, o_pad))
+    hi = taps.astype(mx.float16)
+    lo = ((taps - hi.astype(mx.float32)) * 2048.0).astype(mx.float16)
+    return mx.contiguous(mx.concatenate([hi, lo], axis=-2)), o_pad, c_pad
+
+
+class NaxConv5x5x5(nn.Conv3d):
+    """5x5x5 NDHWC convolution using M5 NAX split-FP16 kernels when beneficial."""
+
+    def __init__(self, inputs: int, outputs: int, kernel: int) -> None:
+        super().__init__(inputs, outputs, kernel, padding=kernel // 2)
+        self._packed: tuple[NativeArray, NativeArray, int, int] | None = None
+
+    def _packed_weight(self) -> tuple[NativeArray, int, int]:
+        cached = self._packed
+        if cached is not None and cached[0] is self.weight:
+            return cached[1], cached[2], cached[3]
+        packed, o_pad, c_pad = _pack_nax5_weight(self.weight)
+        self._packed = (self.weight, packed, o_pad, c_pad)
+        return packed, o_pad, c_pad
+
+    def __call__(self, values: NativeArray) -> NativeArray:
+        batch, depth, height, width, in_channels = (int(n) for n in values.shape)
+        out_channels = int(self.weight.shape[0])
+        if (
+            not nax_available(mx)
+            or values.dtype != mx.float32
+            or in_channels < 16
+            or out_channels < 16
+            or depth * height * width < 32**3
+        ):
+            return super().__call__(values)
+        packed, o_pad, c_pad = self._packed_weight()
+        q, p = width + 4, (height + 4) * (width + 4)
+        chunk = 32 if c_pad % 32 == 0 else 16
+        tn = 16 if o_pad in (16, 48) else 32
+        wm = 8
+        slab = min(
+            depth,
+            max(1, (256 * 1024 * 1024) // ((height + 4) * q * c_pad * 4 * max(1, batch)) - 4),
+        )
+
+        def run_part(d0: int, dd: int) -> NativeArray:
+            rows = (dd + 4) * p
+            flat = _nax5_pack_kernel(
+                inputs=[values, mx.array([d0, depth, height, width, q, rows], dtype=mx.uint32)],
+                template=[("C", c_pad), ("CIN", in_channels), ("CB", chunk), ("TG", 256)],
+                grid=(256 * (dd + 4) * (height + 4), c_pad // chunk, batch),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(batch, rows, c_pad * 2)],
+                output_dtypes=[mx.float16],
+            )[0]
+            tiles = -(-(dd * height * width) // (wm * 32))
+            return _nax5_conv_kernel(
+                inputs=[
+                    flat,
+                    packed,
+                    self.bias,
+                    mx.array([dd, height, width, p, q, rows], dtype=mx.uint32),
+                ],
+                template=[
+                    ("C", c_pad),
+                    ("O", o_pad),
+                    ("OUT", out_channels),
+                    ("WM", wm),
+                    ("WN", 1),
+                    ("TN", tn),
+                ],
+                grid=(32 * wm * o_pad // tn, tiles, batch),
+                threadgroup=(32 * wm, 1, 1),
+                output_shapes=[(batch, dd, height, width, out_channels)],
+                output_dtypes=[mx.float32],
+            )[0]
+
+        if depth <= slab:
+            return run_part(0, depth)
+        output = mx.zeros((batch, depth, height, width, out_channels), dtype=mx.float32)
+        for d0 in range(0, depth, slab):
+            dd = min(slab, depth - d0)
+            part = run_part(d0, dd)
+            output = mx.slice_update(output, part, mx.array([d0]), axes=(1,))
+            mx.eval(output)
+        return output
+
+
+_elu_kernel = mx.fast.metal_kernel(
+    name="synthseg_elu",
+    input_names=["x", "dims"],
+    output_names=["out"],
+    source="""
+uint i = thread_position_in_grid.x;
+uint N = dims[0];
+if (i >= N) return;
+float v = float(x[i]);
+out[i] = OT(v > 0.0f ? v : (metal::exp(v) - 1.0f));
+""",
+    compile_options={"math_mode": "safe"},
+)
+
+_elu_bn_kernel = mx.fast.metal_kernel(
+    name="synthseg_elu_bn",
+    input_names=["x", "mean", "inv_std_w", "bias", "dims"],
+    output_names=["out"],
+    source="""
+uint i = thread_position_in_grid.x;
+uint N = dims[0];
+uint C = dims[1];
+if (i >= N) return;
+uint c = i % C;
+float v = float(x[i]);
+float e = v > 0.0f ? v : (metal::exp(v) - 1.0f);
+out[i] = OT((e - mean[c]) * inv_std_w[c] + bias[c]);
+""",
+    compile_options={"math_mode": "safe"},
+)
+
+_elu_bn_split_kernel = mx.fast.metal_kernel(
+    name="synthseg_elu_bn_split",
+    input_names=["x", "mean", "inv_std_w", "bias", "dims"],
+    output_names=["skip", "out"],
+    source="""
+uint i = thread_position_in_grid.x;
+uint N = dims[0];
+uint C = dims[1];
+if (i >= N) return;
+uint c = i % C;
+float v = float(x[i]);
+float e = v > 0.0f ? v : (metal::exp(v) - 1.0f);
+skip[i] = OT(e);
+out[i] = OT((e - mean[c]) * inv_std_w[c] + bias[c]);
+""",
+    compile_options={"math_mode": "safe"},
+)
 
 
 class CheckpointLayers(nn.Module):
@@ -194,6 +482,8 @@ class CheckpointLayers(nn.Module):
                 packed_cache=self._packed_cache,
                 fp16=self._fp16_conv3d,
             )
+        elif kernel == 5:
+            layer = NaxConv5x5x5(inputs, outputs, kernel)
         else:
             layer = nn.Conv3d(inputs, outputs, kernel, padding=kernel // 2)
         setattr(self, name, layer)
@@ -233,6 +523,10 @@ class BatchNorm3d(nn.Module):
         self.running_mean = mx.zeros((channels,), dtype=mx.float32)
         self.running_var = mx.ones((channels,), dtype=mx.float32)
 
+    def inv_std_weight(self) -> NativeArray:
+        """Return ``rsqrt(running_var + eps) * weight`` in float32."""
+        return mx.rsqrt(self.running_var + self.eps) * self.weight
+
     def __call__(self, x: NativeArray) -> NativeArray:
         """Normalize a five-dimensional channels-last tensor using stored statistics."""
         if x.ndim != 5 or x.shape[-1] != self.weight.shape[0]:
@@ -241,9 +535,8 @@ class BatchNorm3d(nn.Module):
             return self._accuracy_ops.batch_norm_ndhwc(
                 x, self.running_mean, self.running_var, self.weight, self.bias
             )
-        return (x - self.running_mean) * mx.rsqrt(
-            self.running_var + self.eps
-        ) * self.weight + self.bias
+        out = (x.astype(mx.float32) - self.running_mean) * self.inv_std_weight() + self.bias
+        return out if x.dtype == mx.float32 else out.astype(x.dtype)
 
 
 def repeat_upsample(x: NativeArray, skip: NativeArray | None) -> NativeArray:
@@ -328,36 +621,88 @@ class UNet(CheckpointLayers):
 
     def _elu(self, values: NativeArray) -> NativeArray:
         """Apply the selected standard or compensated ELU operation."""
-        return nn.elu(values) if self._accuracy_ops is None else self._accuracy_ops.elu(values)
+        if self._accuracy_ops is not None:
+            return self._accuracy_ops.elu(values)
+        out_dtype = values.dtype
+        return _elu_kernel(
+            inputs=[values, mx.array([values.size], dtype=mx.uint32)],
+            template=[("OT", out_dtype)],
+            grid=(((values.size + 255) // 256) * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[values.shape],
+            output_dtypes=[out_dtype],
+            stream=mx.gpu,
+        )[0]
+
+    def _elu_bn(self, values: NativeArray, norm_name: str) -> NativeArray:
+        """Apply ELU followed by BatchNorm3d, fused on Metal when non-compensated."""
+        norm = cast(BatchNorm3d, self.layer(norm_name))
+        if self._accuracy_ops is not None:
+            return norm(self._accuracy_ops.elu(values))
+        out_dtype = values.dtype
+        dims = mx.array([values.size, int(values.shape[-1])], dtype=mx.uint32)
+        return _elu_bn_kernel(
+            inputs=[values, norm.running_mean, norm.inv_std_weight(), norm.bias, dims],
+            template=[("OT", out_dtype)],
+            grid=(((values.size + 255) // 256) * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[values.shape],
+            output_dtypes=[out_dtype],
+            stream=mx.gpu,
+        )[0]
+
+    def _elu_bn_split(self, values: NativeArray, norm_name: str) -> tuple[NativeArray, NativeArray]:
+        """Return ``(elu(values), bn(elu(values)))`` in one Metal pass."""
+        norm = cast(BatchNorm3d, self.layer(norm_name))
+        if self._accuracy_ops is not None:
+            skip = self._accuracy_ops.elu(values)
+            return skip, norm(skip)
+        out_dtype = values.dtype
+        dims = mx.array([values.size, int(values.shape[-1])], dtype=mx.uint32)
+        skip, out = _elu_bn_split_kernel(
+            inputs=[values, norm.running_mean, norm.inv_std_weight(), norm.bias, dims],
+            template=[("OT", out_dtype)],
+            grid=(((values.size + 255) // 256) * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[values.shape, values.shape],
+            output_dtypes=[out_dtype, out_dtype],
+            stream=mx.gpu,
+        )
+        return skip, out
 
     def logits(self, x: NativeArray, *, bounded: bool = False) -> NativeArray:
         """Return the released likelihood layer before the probability softmax.
 
-        ``bounded`` evaluates every level before building the next, and each
-        full-resolution operation on its own; see ``SynthSegModel.predict``.
+        ``bounded`` evaluates the full-resolution decoder entry before the final
+        full-resolution convolutions; see ``SynthSegModel.predict``.
         """
         settle = _evaluate if bounded else _defer
+        if self._fp16_conv3d and self._accuracy_ops is None:
+            x = x.astype(mx.float16)
         skips: list[NativeArray] = []
         for level in range(5):
-            full_resolution = settle if level == 0 else _defer
-            x = full_resolution(self._elu(self.layer(f"{self.prefix}_conv_downarm_{level}_0")(x)))
-            x = settle(self._elu(self.layer(f"{self.prefix}_conv_downarm_{level}_1")(x)))
+            x = self._elu(self.layer(f"{self.prefix}_conv_downarm_{level}_0")(x))
+            conv1 = self.layer(f"{self.prefix}_conv_downarm_{level}_1")(x)
             # The source stores skip tensors before batch normalization.
             if level < 4:
-                skips.append(x)
-            x = self.layer(f"{self.prefix}_bn_down_{level}")(x)
-            if level < 4:
-                x = settle(self.pool(x))
+                skip, x = self._elu_bn_split(conv1, f"{self.prefix}_bn_down_{level}")
+                skips.append(skip)
+                x = self.pool(x)
+            else:
+                x = self._elu_bn(conv1, f"{self.prefix}_bn_down_{level}")
         for level in range(4):
-            full_resolution = settle if level == 3 else _defer
             skip = skips.pop()
-            x = full_resolution(
-                repeat_upsample(x, skip if level < 4 - self.skip_n_concatenations else None)
+            x = repeat_upsample(x, skip if level < 4 - self.skip_n_concatenations else None)
+            if level == 3:
+                x = settle(x)
+            x = self._elu(self.layer(f"{self.prefix}_conv_uparm_{level + 5}_0")(x))
+            x = self._elu_bn(
+                self.layer(f"{self.prefix}_conv_uparm_{level + 5}_1")(x),
+                f"{self.prefix}_bn_up_{level}",
             )
-            x = full_resolution(self._elu(self.layer(f"{self.prefix}_conv_uparm_{level + 5}_0")(x)))
-            x = self._elu(self.layer(f"{self.prefix}_conv_uparm_{level + 5}_1")(x))
-            x = settle(self.layer(f"{self.prefix}_bn_up_{level}")(x))
-        return settle(self.layer(f"{self.prefix}_likelihood")(x))
+        if x.dtype != mx.float32:
+            x = x.astype(mx.float32)
+        return self.layer(f"{self.prefix}_likelihood")(x)
 
 
 class RobustSegmentation(nn.Module):
@@ -422,21 +767,21 @@ class RobustSegmentation(nn.Module):
         return self.fine(mx.concatenate([image, groups], axis=-1), bounded=bounded)
 
 
-# QC has one active input class per voxel. Spatial/class/output weight order
-# makes neighboring output channels read neighboring coefficients on Metal.
+# QC has one active input class per voxel. Reading indices once per voxel across
+# all O output channels avoids O-way redundant global loads.
 _qc_class_convolution = mx.fast.metal_kernel(
-    name="synthseg_qc_class_convolution",
+    name="synthseg_qc_class_convolution_v2",
     input_names=["indices", "weights", "bias"],
     output_names=["out"],
     source="""
-uint wc=thread_position_in_grid.x;
-if (wc>=W*O) return;
+uint w=thread_position_in_grid.x;
+if (w>=W) return;
 uint row=thread_position_in_grid.y;
 uint batch=thread_position_in_grid.z;
-int d=row/H,h=row%H,w=wc/O;
-uint co=wc%O;
+int d=row/H,h=row%H;
 ulong base=ulong(batch)*D*H*W;
-float value=0.f;
+float acc[O];
+for (uint co=0;co<O;++co) acc[co]=0.f;
 #pragma unroll
 for (int kd=0;kd<5;kd++) {
     int zd=d+kd-2;
@@ -450,11 +795,18 @@ for (int kd=0;kd<5;kd++) {
             int xw=w+kw-2;
             if (xw<0||xw>=W) continue;
             int label=indices[base+(ulong(zd)*H+yh)*W+xw];
-            if(label>=0&&label<C) value=fma(1.f,weights[(((kd*5+kh)*5+kw)*C+label)*O+co],value);
+            if(label>=0&&label<C) {
+                const device float* wp=weights+(((kd*5+kh)*5+kw)*C+label)*O;
+                for (uint co=0;co<O;++co) acc[co]=fma(1.f,wp[co],acc[co]);
+            }
         }
     }
 }
-out[(base+ulong(row)*W+w)*O+co]=value+bias[co];
+ulong out_base=(base+ulong(row)*W+w)*O;
+for (uint co=0;co<O;++co) {
+    float v=acc[co]+bias[co];
+    out[out_base+co]=RELU?(isnan(v)?v:max(v,0.f)):v;
+}
 """,
     compile_options={"math_mode": "safe"},
 )
@@ -509,6 +861,7 @@ class QCNet(CheckpointLayers):
     def __init__(self, labels: int, *, features: int = 24) -> None:
         """Construct the residual quality-control encoder and scoring layers."""
         super().__init__()
+        self._class_weight_cache: dict[str, tuple[NativeArray, NativeArray]] = {}
         channels = labels
         for level in range(4):
             width = features * 2**level
@@ -584,17 +937,27 @@ class QCNet(CheckpointLayers):
         """Run quality scoring on a channels-last one-hot class map."""
         return self._forward(x, 0)
 
-    def _class_convolve(self, name: str, indices: NativeArray) -> NativeArray:
+    def _class_convolve(
+        self, name: str, indices: NativeArray, *, relu: bool = False
+    ) -> NativeArray:
         # Same result as convolving the one-hot encoding of ``indices`` (NDHW int32) with
         # layer ``name``; indices outside [0, C) contribute nothing, as an all-zero one-hot.
         """Convolve integer class indices without materializing a one-hot volume."""
         layer = cast("NativeConv3d", self.layer(name))
         batch, depth, height, width = indices.shape
-        channels, outputs = layer.weight.shape[-1], layer.weight.shape[0]
+        channels, outputs = int(layer.weight.shape[-1]), int(layer.weight.shape[0])
+        cached = self._class_weight_cache.get(name)
+        if cached is not None and cached[0] is layer.weight:
+            weights = cached[1]
+        else:
+            weights = mx.contiguous(mx.transpose(layer.weight, (1, 2, 3, 4, 0)))
+            self._class_weight_cache[name] = (layer.weight, weights)
         return _qc_class_convolution(
-            inputs=[indices, mx.transpose(layer.weight, (1, 2, 3, 4, 0)), layer.bias],
-            template=list(dict(D=depth, H=height, W=width, C=channels, O=outputs).items()),
-            grid=((((width * outputs + 255) // 256) * 256), depth * height, batch),
+            inputs=[indices, weights, layer.bias],
+            template=list(
+                dict(D=depth, H=height, W=width, C=channels, O=outputs, RELU=relu).items()
+            ),
+            grid=((((width + 255) // 256) * 256), depth * height, batch),
             threadgroup=(256, 1, 1),
             output_shapes=[(batch, depth, height, width, outputs)],
             output_dtypes=[mx.float32],
@@ -611,8 +974,8 @@ class QCNet(CheckpointLayers):
         if channels > 16:
             one_hot = (indices[..., None] == mx.arange(channels, dtype=mx.int32)).astype(mx.float32)
             return self._forward(one_hot, 0, bounded=bounded)
-        residual = nn.relu(self._class_convolve("qc_expand_down_merge_0", indices))
-        x = nn.relu(self._class_convolve("qc_conv_downarm_0_0", indices))
+        residual = self._class_convolve("qc_expand_down_merge_0", indices, relu=True)
+        x = self._class_convolve("qc_conv_downarm_0_0", indices, relu=True)
         return self._forward(self._finish_block(x, residual, 0, bounded=bounded), 1)
 
 
@@ -665,13 +1028,17 @@ def crop_for_qc(indices: NativeArray, target: int = 224) -> NativeArray:
 
 
 def _gaussian_weight(sigma: float, *, accurate: bool = False) -> NativeArray:
-    """Normalized 3-D Gaussian kernel ``(K, K, K)`` with ``K = 2 * (ceil(2.5 * sigma) // 2) + 1``.
+    """Normalized 3-D Gaussian kernel ``(K, K, K)`` with ``K >= 3`` when ``sigma > 0``.
 
-    ``sigma`` is in voxels; 0 gives a 1x1x1 identity kernel. ``accurate`` builds the
-    coefficients in float64 and rounds once to float32, for ``compensated-fp32``
-    precision.
+    Uses ``K = max(3, 2 * (ceil(2.5 * sigma) // 2) + 1)``. ``sigma`` is in voxels; 0
+    gives a 1x1x1 identity kernel. ``accurate`` builds the coefficients in float64
+    and rounds once to float32, for ``compensated-fp32`` precision.
     """
-    width = int(math.ceil(2.5 * sigma) / 2) * 2 + 1
+    if not math.isfinite(sigma) or sigma < 0:
+        raise ModelExecutionError("SynthSeg Gaussian smoothing sigma must be finite and >= 0")
+    if sigma == 0:
+        return mx.ones((1, 1, 1), dtype=mx.float32)
+    width = max(3, int(math.ceil(2.5 * sigma) / 2) * 2 + 1)
     if accurate:
         # Fixed coefficients use the source's double formula and one FP32 rounding.
         # Learned inference still executes entirely on Metal.
@@ -935,7 +1302,7 @@ class SynthSegModel(nn.Module):
         convolution). The operations are unchanged, so results are bitwise
         identical to evaluating ``__call__``.
 
-        MLX's free-buffer cache is disabled while predicting and the caller's
+        MLX's free-buffer cache is capped at 512 MiB while predicting and the caller's
         limit is restored afterwards. Staged evaluation frees buffers of many
         sizes that are rarely reused, and the default limit (the memory limit)
         let the cache grow past the working set: on the same input the cache
@@ -943,11 +1310,10 @@ class SynthSegModel(nn.Module):
         live peak unchanged and held less cached memory.
         """
 
-        previous = mx.set_cache_limit(0)
+        previous = mx.set_cache_limit(_PREDICT_CACHE_LIMIT)
         try:
             outputs = self._forward(image, bounded=True)
-            # Temporaries are freed as the GPU finishes; wait so none reach the cache.
-            mx.synchronize()
+            mx.eval(*(value for value in outputs if value is not None))
             return outputs
         finally:
             mx.set_cache_limit(previous)

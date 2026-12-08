@@ -17,13 +17,12 @@ from __future__ import annotations
 
 # Extracted label correspondence and CSV writer; explicit integer scalars support NumPy 2.
 import csv
-import os
 from collections.abc import Sequence
+from pathlib import Path
 from typing import cast
 
 import numpy as np
 
-from synthseg_mlx._lab2im import utils
 from synthseg_mlx._typing import (
     IndexArray,
     IntArray,
@@ -78,6 +77,25 @@ def get_flip_indices(
     return labels_segmentation, flip_indices, unique_idx
 
 
+def csv_header(
+    labels: IndexArray, names: NameArray | None, *, skip_first: bool = True, last_first: bool = False
+) -> list[str]:
+    """Build CSV column headers in unique-label order."""
+    labels, unique_idx = np.unique(labels, return_index=True)
+    if skip_first:
+        labels = labels[1:]
+    if names is not None:
+        names_list = cast(list[str], names[unique_idx].tolist())
+        if skip_first:
+            names_list = names_list[1:]
+        header = names_list
+    else:
+        header = [str(lab) for lab in labels]
+    if last_first:
+        header = [header[-1], *header[:-1]]
+    return header
+
+
 def write_csv(path_csv: str, data: Sequence[object] | None, unique_file: bool, labels: IndexArray, names: NameArray | None, skip_first: bool=True, last_first: bool=False) -> None:
     """Write or append to a CSV with one column per label.
 
@@ -91,19 +109,8 @@ def write_csv(path_csv: str, data: Sequence[object] | None, unique_file: bool, l
     """
 
     # initialisation
-    utils.mkdir(os.path.dirname(path_csv))
-    labels, unique_idx = np.unique(labels, return_index=True)
-    if skip_first:
-        labels = labels[1:]
-    if names is not None:
-        names_list = cast(list[str], names[unique_idx].tolist())
-        if skip_first:
-            names_list = names_list[1:]
-        header = names_list
-    else:
-        header = [str(lab) for lab in labels]
-    if last_first:
-        header = [header[-1]] + header[:-1]
+    Path(path_csv).parent.mkdir(parents=True, exist_ok=True)
+    header = csv_header(labels, names, skip_first=skip_first, last_first=last_first)
     if (not unique_file) & (data is None):
         raise ValueError('data can only be None when initialising a unique volume file')
 

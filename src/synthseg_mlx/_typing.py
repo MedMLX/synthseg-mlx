@@ -120,20 +120,6 @@ class NiftiApi(Protocol):
         ...
 
 
-class FloatGridApi(Protocol):
-    def arange(
-        self, *, start: NumericScalar, stop: NumericScalar, step: NumericScalar
-    ) -> DoubleArray:
-        """Construct the float64 grid over the requested interval."""
-        ...
-
-
-class IntegerConcatApi(Protocol):
-    def concatenate(self, arrays: Sequence[Sequence[int | np.int32 | np.int64]]) -> IndexArray:
-        """Concatenate integer sequences into an index array."""
-        ...
-
-
 class IntegerGridApi(Protocol):
     def arange(self, stop: int) -> IntArray:
         """Create integer indices from zero to the exclusive stop."""

@@ -64,3 +64,17 @@ def load_label_data(*, v1: bool = False, robust: bool = False) -> LabelData | Ro
         with root.joinpath(name).open("rb") as payload:
             arrays[key] = cast(HostArray, np.load(payload, allow_pickle=False))
     return cast(LabelData | RobustLabelData, arrays)
+
+
+def label_names(*, v1: bool = False) -> dict[int, str]:
+    """Map every segmentation and parcellation label value to its name."""
+
+    data = load_label_data(v1=v1)
+    pairs = (
+        (data["segmentation"], data["segmentation_names"]),
+        (data["parcellation"], data["parcellation_names"]),
+    )
+    names: dict[int, str] = {}
+    for values, labels in pairs:
+        names.update({int(value): str(name) for value, name in zip(values, labels, strict=True)})
+    return names
