@@ -60,7 +60,7 @@ MODEL = {
     "task": "segmentation",
     "run": "synthseg_mlx.medmlx:run",
     # Measured MLX peak for a 160x192x192 T1 MRI with parcellation; larger inputs need more.
-    "peak_memory_gb": 11.6,
+    "peak_memory_gb": 4.9,
     "summary": (
         "Brain MRI (or CT in Hounsfield units) segmentation with cortical parcellation, "
         "regional volumes and QC scores."

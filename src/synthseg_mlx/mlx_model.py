@@ -71,6 +71,8 @@ def _defer(value: NativeArray) -> NativeArray:
 
 
 _PREDICT_CACHE_LIMIT = 512 << 20
+# Depth slices turned into label probabilities per evaluation by the bounded predictor.
+_PROBABILITY_SLAB = 16
 
 
 def _parameter_shapes(tree: ParameterTree, prefix: str = "") -> dict[str, tuple[int, ...]]:
@@ -611,8 +613,27 @@ class UNet(CheckpointLayers):
         self.pool = nn.MaxPool3d(2, stride=2)
 
     def __call__(self, x: NativeArray, *, bounded: bool = False) -> NativeArray:
-        """Return per-voxel label probabilities; see ``logits`` for ``bounded``."""
-        logits = self.logits(x, bounded=bounded)
+        """Return per-voxel label probabilities.
+
+        ``bounded`` evaluates the network level by level and turns the last
+        feature map into probabilities one depth slab at a time, so the full
+        logits never sit beside the full probabilities; see
+        ``SynthSegModel.predict``.
+        """
+        if not bounded:
+            return self._probabilities(self.logits(x))
+        features = _evaluate(self._features(x, bounded=True))
+        likelihood = self.layer(f"{self.prefix}_likelihood")
+        slabs = [
+            _evaluate(
+                self._probabilities(likelihood(features[:, start : start + _PROBABILITY_SLAB]))
+            )
+            for start in range(0, features.shape[1], _PROBABILITY_SLAB)
+        ]
+        return slabs[0] if len(slabs) == 1 else mx.concatenate(slabs, axis=1)
+
+    def _probabilities(self, logits: NativeArray) -> NativeArray:
+        """Apply the selected standard or compensated softmax over labels."""
         return (
             mx.softmax(logits, axis=-1)
             if self._accuracy_ops is None
@@ -673,9 +694,13 @@ class UNet(CheckpointLayers):
     def logits(self, x: NativeArray, *, bounded: bool = False) -> NativeArray:
         """Return the released likelihood layer before the probability softmax.
 
-        ``bounded`` evaluates the full-resolution decoder entry before the final
-        full-resolution convolutions; see ``SynthSegModel.predict``.
+        ``bounded`` evaluates each encoder and decoder level before the next is
+        built; see ``SynthSegModel.predict``.
         """
+        return self.layer(f"{self.prefix}_likelihood")(self._features(x, bounded=bounded))
+
+    def _features(self, x: NativeArray, *, bounded: bool = False) -> NativeArray:
+        """Return the last decoder level's float32 activations."""
         settle = _evaluate if bounded else _defer
         if self._fp16_conv3d and self._accuracy_ops is None:
             x = x.astype(mx.float16)
@@ -688,21 +713,27 @@ class UNet(CheckpointLayers):
                 skip, x = self._elu_bn_split(conv1, f"{self.prefix}_bn_down_{level}")
                 skips.append(skip)
                 x = self.pool(x)
+                if bounded:
+                    mx.eval(x, skip)
+                del skip
             else:
                 x = self._elu_bn(conv1, f"{self.prefix}_bn_down_{level}")
+            del conv1
         for level in range(4):
             skip = skips.pop()
-            x = repeat_upsample(x, skip if level < 4 - self.skip_n_concatenations else None)
-            if level == 3:
-                x = settle(x)
-            x = self._elu(self.layer(f"{self.prefix}_conv_uparm_{level + 5}_0")(x))
-            x = self._elu_bn(
-                self.layer(f"{self.prefix}_conv_uparm_{level + 5}_1")(x),
-                f"{self.prefix}_bn_up_{level}",
+            x = settle(
+                repeat_upsample(x, skip if level < 4 - self.skip_n_concatenations else None)
             )
-        if x.dtype != mx.float32:
-            x = x.astype(mx.float32)
-        return self.layer(f"{self.prefix}_likelihood")(x)
+            # Release the skip once it is concatenated.
+            del skip
+            x = self._elu(self.layer(f"{self.prefix}_conv_uparm_{level + 5}_0")(x))
+            x = settle(
+                self._elu_bn(
+                    self.layer(f"{self.prefix}_conv_uparm_{level + 5}_1")(x),
+                    f"{self.prefix}_bn_up_{level}",
+                )
+            )
+        return x if x.dtype == mx.float32 else x.astype(mx.float32)
 
 
 class RobustSegmentation(nn.Module):

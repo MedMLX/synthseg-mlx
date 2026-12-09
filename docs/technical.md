@@ -48,7 +48,8 @@ reductions execute in alternating slabs.
 | Posterior cleanup and topology masks | 3.90 | 3.77 |
 | Volume accumulation | 4.04 | 4.04 |
 
-The parcellation U-Net sets the peak after the change. A second profile took
+The parcellation U-Net set the peak after that change;
+[level-by-level evaluation](#level-by-level-evaluation) later lowered it. A second profile took
 every other slice of the acquired MRI to exercise resampling from 1 × 1 × 2 mm
 to 1 mm and ran with `crop=(160, 192, 192)`. Resampling used no MLX memory. Crop
 restoration and reorientation ran on the host, with 3.34 GB of MLX allocations
@@ -73,3 +74,33 @@ any pair was 3.43%.
 For all six variant and parcellation combinations, the run with posterior
 export had zero differing mask voxels, byte-identical volume and QC CSVs,
 and bit-identical float32 posteriors.
+
+## Level-by-level evaluation
+
+The bounded predictor evaluates each U-Net encoder and decoder level before
+building the next, releases each skip tensor once it is concatenated, and turns
+the last feature map into label probabilities 16 depth slices at a time. Before
+this change only the full-resolution decoder entry was evaluated separately,
+and each network's full logits were live beside its full probabilities. The
+operations are unchanged.
+
+Measured on an Apple M5 Max with MLX 0.32.5 on a public T1 MRI
+(1 × 1.33 × 1.33 mm, resampled to 1 mm), with `crop=(160, 192, 192)` unless
+noted and `save_posteriors=True`. Each row is the larger MLX allocator peak of
+two runs of the public `run` path in one process, and the wall time of the
+second run.
+
+| Variant | Precision | Peak before → after (GB) | Wall time before → after (s) |
+| :--- | :--- | ---: | ---: |
+| Standard, parcellation | `source-fp32` | 6.875 → 4.806 | 5.86 → 5.98 |
+| Standard, no parcellation | `source-fp32` | 6.560 → 4.619 | 5.20 → 5.29 |
+| Robust, parcellation | `source-fp32` | 7.104 → 5.035 | 5.91 → 6.15 |
+| v1+fast, parcellation | `source-fp32` | 7.607 → 5.538 | 6.34 → 6.38 |
+| Standard, parcellation | `compensated-fp32` | 14.539 → 9.089 | 23.15 → 24.62 |
+| Standard, parcellation | `fast-fp16` | 7.574 → 4.646 | 5.36 → 5.29 |
+| Standard, parcellation, uncropped 160 × 256 × 256 | `source-fp32` | 11.575 → 8.261 | 7.47 → 7.73 |
+
+In every row the label map and float32 posteriors were bit-identical and the
+volume and QC tables were byte-identical. For the standard run with
+parcellation, the 72-channel concatenation entering the full-resolution decoder
+now sets the peak.
