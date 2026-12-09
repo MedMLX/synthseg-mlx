@@ -29,7 +29,7 @@ from synthseg_mlx import (
 )
 from synthseg_mlx._lab2im import edit_volumes, utils
 from synthseg_mlx._typing import DoubleArray, FloatArray, NiftiApi
-from synthseg_mlx.mlx_model import NaxConv5x5x5
+from synthseg_mlx.mlx_model import NaxConv5x5x5, UNet
 from synthseg_mlx.mlx_postprocess import postprocess_mlx
 
 nib = cast(NiftiApi, nib_runtime)
@@ -437,6 +437,33 @@ def test_qc_bounded_matches_unbounded_and_nax5_matches_conv3d(
     out_ref_np = cast(FloatArray, np.array(out_ref))
     np.testing.assert_allclose(out_nax_np, out_ref_np, rtol=1e-4, atol=1e-4)
     assert math.isfinite(float(np.max(np.abs(out_nax_np))))
+
+
+@pytest.mark.parametrize("nax", ["1", "0"])
+@pytest.mark.parametrize(
+    ("kernel", "skipped", "fp16"),
+    [(3, 0, False), (3, 0, True), (5, 2, False)],
+    ids=["segmentation", "fp16", "denoiser"],
+)
+def test_unet_depth_slabs_match_whole_volume(
+    monkeypatch: pytest.MonkeyPatch, nax: str, kernel: int, skipped: int, fp16: bool
+) -> None:
+    """The bounded U-Net's depth slabs reproduce the whole-volume graph bit-for-bit."""
+    monkeypatch.setenv("MEDMLX_NAX_CONV", nax)
+    mx.random.seed(7)
+    net = UNet(
+        2, 5, "unet", features=4, kernel_size=kernel, skip_n_concatenations=skipped,
+        fp16_conv3d=fp16,
+    )
+    mlxc.eval(net.parameters())
+    # Depth 48 spans three 16-slice slabs, so the middle one has neighbors on both sides.
+    image = mx.random.uniform(-1.0, 1.0, (1, 48, 16, 32, 2))
+    bounded = net(image, bounded=True)
+    whole = net(image)
+    mlxc.eval(bounded, whole)
+    np.testing.assert_array_equal(
+        cast(FloatArray, np.array(bounded)), cast(FloatArray, np.array(whole))
+    )
 
 
 def test_batch_norm_inv_std_weight_reflects_in_place_updates() -> None:

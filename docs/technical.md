@@ -104,3 +104,63 @@ In every row the label map and float32 posteriors were bit-identical and the
 volume and QC tables were byte-identical. For the standard run with
 parcellation, the 72-channel concatenation entering the full-resolution decoder
 now sets the peak.
+
+## Depth slabs at full resolution
+
+The bounded predictor computes the two full-resolution U-Net levels, the first
+encoder level and the last decoder level, 16 depth slices at a time, and writes
+each network's label probabilities into one array 8 slices at a time. A slab is
+convolved together with the neighboring slices its two stacked convolutions
+read (two on each side for 3 × 3 × 3 kernels, four for the 5 × 5 × 5 denoiser),
+and only the slab's own slices are kept. Every voxel therefore receives the
+same inputs as in the whole-volume convolution. The 72-channel concatenation
+entering the last decoder level is built one slab at a time, and the
+probability slabs no longer sit beside their concatenated copy.
+
+`mx.slice_update` reuses the output buffer only while nothing else refers to
+it. After `mx.eval` returns, the completion handler of the last command buffer
+can still hold a reference, and an update encoded in that window copies the
+whole array. In a loop writing 8-slice slabs into a 3.47 GB array, 42 of 240
+updates copied it on an Apple M1 Max and 1 of 144 on an Apple M5 Max. The
+predictor calls `mx.synchronize` after each slab; with it, none of 840 updates
+on the M1 Max or 504 on the M5 Max copied.
+
+The default run does not crop. The measurements below use the uncropped
+192 × 256 × 256 T1 MRI at 1 mm from
+[OpenNeuro ds000117](https://openneuro.org/datasets/ds000117)
+(`sub-01_ses-mri_T1w`) in `source-fp32` with MLX 0.32.5. Each row is one call
+of the public `run` path in a fresh process with a Metal trace attached. The
+peak is the MLX allocator peak through output writing.
+
+| Mac | Run | Peak before → after (GB) | Network stage before → after (s) |
+| :--- | :--- | ---: | ---: |
+| M5 Max | Standard, parcellation | 9.840 → 7.764 | 4.61 → 3.91 |
+| M5 Max | Standard, no parcellation | 9.417 → 6.850 | 2.78 → 2.64 |
+| M5 Max | Standard, parcellation, `crop=(160, 192, 192)` | 4.806 → 4.672 | 2.08 → 1.93 |
+| M1 Max | Standard, parcellation | 19.486 → 7.645 | 10.19 → 10.83 |
+| M1 Max | Standard, parcellation, `crop=(160, 192, 192)` | 9.265 → 6.275 | 5.64 → 5.66 |
+
+The M1 Max lacks the M5 convolution kernels and runs the multi-channel
+3 × 3 × 3 convolutions through `mx.conv3d`. With parcellation, postprocessing
+now sets the peak of the uncropped run on both Macs; the network stage alone
+peaked at 7.351 GB on the M5 Max and 7.275 GB on the M1 Max.
+
+Six alternating fresh-process rounds without tracing timed the network stage
+of the standard run with parcellation on the uncropped scan and recorded the
+process memory footprint above its level after model load.
+
+| Mac | Warm call before → after (s) | Ratio (97% interval) | Footprint before → after (MB) |
+| :--- | ---: | ---: | ---: |
+| M5 Max | 4.39 → 3.97 | 0.89 to 0.91 | 10,804 → 7,651 |
+| M1 Max | 10.23 → 10.84 | 1.06 | 19,017 → 7,299 |
+
+Each slab recomputes its neighboring slices, a quarter more convolution work at
+the two full-resolution levels.
+
+Segmentation posteriors, parcellation posteriors and QC scores were
+bit-identical to the previous predictor for the standard variant on the whole
+scan in `source-fp32` and `fast-fp16`, and on the 160 × 192 × 192 crop for the
+standard variant in `source-fp32` and `compensated-fp32` and for the fast,
+robust and v1 variants. On the M5 Max this held with the M5 convolution kernels
+enabled and disabled. On the M1 Max the SHA-256 digests of the three outputs
+matched in all seven configurations.

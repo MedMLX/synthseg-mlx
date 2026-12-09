@@ -59,8 +59,9 @@ MODEL = {
     "label": "SynthSeg 2.0",
     "task": "segmentation",
     "run": "synthseg_mlx.medmlx:run",
-    # Measured MLX peak for a 160x192x192 T1 MRI with parcellation; larger inputs need more.
-    "peak_memory_gb": 4.9,
+    # Measured MLX peak for an uncropped 192x256x256 T1 MRI with parcellation, the
+    # default `run` path; larger inputs need more and `crop` lowers it.
+    "peak_memory_gb": 7.8,
     "summary": (
         "Brain MRI (or CT in Hounsfield units) segmentation with cortical parcellation, "
         "regional volumes and QC scores."

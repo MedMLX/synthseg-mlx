@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from medmlx_core.compensated import CompensatedFloat32Operators
     from mlx.core import array as NativeArray
     from mlx.nn.layers.base import Module as NativeModule
@@ -72,7 +74,50 @@ def _defer(value: NativeArray) -> NativeArray:
 
 _PREDICT_CACHE_LIMIT = 512 << 20
 # Depth slices turned into label probabilities per evaluation by the bounded predictor.
-_PROBABILITY_SLAB = 16
+_PROBABILITY_SLAB = 8
+# Depth slices of a full-resolution U-Net level computed per evaluation by the
+# bounded predictor. Even, so slab edges fall on pooling and upsampling pairs.
+_LEVEL_SLAB = 16
+
+
+def _depth_slabs(depth: int, halo: int) -> Iterator[tuple[int, int, int, int]]:
+    """Yield ``(start, stop, lo, hi)`` for each depth slab of a two-convolution level.
+
+    Slices ``[start, stop)`` of the level's output depend only on input slices
+    ``[lo, hi)``: the slab widened by ``halo`` and clipped to the volume, so zero
+    padding is applied only at the volume's own ends.
+    """
+
+    for start in range(0, depth, _LEVEL_SLAB):
+        stop = min(start + _LEVEL_SLAB, depth)
+        yield start, stop, max(start - halo, 0), min(stop + halo, depth)
+
+
+def _with_slab(
+    stored: NativeArray | None, part: NativeArray, start: int, depth: int
+) -> NativeArray:
+    """Return a ``depth``-slice array holding ``stored`` with ``part`` at depth ``start``.
+
+    The result is lazy. Rebind the caller's name to it, then pass it to
+    ``_finish_slab``: MLX updates the stored buffer in place only while nothing
+    else refers to it, and otherwise copies the whole array for the slab.
+    """
+
+    if stored is None:
+        stored = mx.zeros((part.shape[0], depth, *part.shape[2:]), dtype=part.dtype)
+    return mx.slice_update(stored, part, mx.array([start]), axes=(1,))
+
+
+def _finish_slab(*stored: NativeArray) -> None:
+    """Evaluate slab updates and wait until the GPU has completed them.
+
+    ``mx.eval`` can return while the command buffer's completion handler still
+    refers to the evaluated arrays. An update encoded in that window copies the
+    whole array; ``mx.synchronize`` closes it.
+    """
+
+    mx.eval(*stored)
+    mx.synchronize()
 
 
 def _parameter_shapes(tree: ParameterTree, prefix: str = "") -> dict[str, tuple[int, ...]]:
@@ -401,7 +446,7 @@ class NaxConv5x5x5(nn.Conv3d):
             dd = min(slab, depth - d0)
             part = run_part(d0, dd)
             output = mx.slice_update(output, part, mx.array([d0]), axes=(1,))
-            mx.eval(output)
+            _finish_slab(output)
         return output
 
 
@@ -596,6 +641,8 @@ class UNet(CheckpointLayers):
             raise ModelExecutionError("Invalid SynthSeg U-Net architecture")
         self.prefix = prefix
         self.skip_n_concatenations = skip_n_concatenations
+        # Input slices beyond a depth slab that its two stacked convolutions read.
+        self._slab_halo = 2 * (kernel_size // 2)
         for level in range(5):
             width = features * 2**level
             self.conv(f"{prefix}_conv_downarm_{level}_0", channels, width, kernel_size)
@@ -616,21 +663,21 @@ class UNet(CheckpointLayers):
         """Return per-voxel label probabilities.
 
         ``bounded`` evaluates the network level by level and turns the last
-        feature map into probabilities one depth slab at a time, so the full
-        logits never sit beside the full probabilities; see
-        ``SynthSegModel.predict``.
+        feature map into probabilities one depth slab at a time, written into
+        one output array, so the full logits never sit beside the full
+        probabilities; see ``SynthSegModel.predict``.
         """
         if not bounded:
             return self._probabilities(self.logits(x))
         features = _evaluate(self._features(x, bounded=True))
         likelihood = self.layer(f"{self.prefix}_likelihood")
-        slabs = [
-            _evaluate(
-                self._probabilities(likelihood(features[:, start : start + _PROBABILITY_SLAB]))
-            )
-            for start in range(0, features.shape[1], _PROBABILITY_SLAB)
-        ]
-        return slabs[0] if len(slabs) == 1 else mx.concatenate(slabs, axis=1)
+        depth = int(features.shape[1])
+        probabilities: NativeArray | None = None
+        for start in range(0, depth, _PROBABILITY_SLAB):
+            part = self._probabilities(likelihood(features[:, start : start + _PROBABILITY_SLAB]))
+            probabilities = _with_slab(probabilities, part, start, depth)
+            _finish_slab(probabilities)
+        return cast("NativeArray", probabilities)
 
     def _probabilities(self, logits: NativeArray) -> NativeArray:
         """Apply the selected standard or compensated softmax over labels."""
@@ -705,7 +752,15 @@ class UNet(CheckpointLayers):
         if self._fp16_conv3d and self._accuracy_ops is None:
             x = x.astype(mx.float16)
         skips: list[NativeArray] = []
+        # The two full-resolution levels hold the largest tensors, so the bounded
+        # predictor computes them one depth slab at a time.
+        slabbed = bounded and int(x.shape[1]) > _LEVEL_SLAB
         for level in range(5):
+            if slabbed and level == 0:
+                x, skip = self._first_level_slabs(x)
+                skips.append(skip)
+                del skip
+                continue
             x = self._elu(self.layer(f"{self.prefix}_conv_downarm_{level}_0")(x))
             conv1 = self.layer(f"{self.prefix}_conv_downarm_{level}_1")(x)
             # The source stores skip tensors before batch normalization.
@@ -721,9 +776,14 @@ class UNet(CheckpointLayers):
             del conv1
         for level in range(4):
             skip = skips.pop()
-            x = settle(
-                repeat_upsample(x, skip if level < 4 - self.skip_n_concatenations else None)
-            )
+            if level >= 4 - self.skip_n_concatenations:
+                skip = None
+            # A skip of another depth takes the whole-volume path, which rejects it.
+            if slabbed and level == 3 and (skip is None or skip.shape[1] == 2 * x.shape[1]):
+                x = self._last_level_slabs(x, skip)
+                del skip
+                continue
+            x = settle(repeat_upsample(x, skip))
             # Release the skip once it is concatenated.
             del skip
             x = self._elu(self.layer(f"{self.prefix}_conv_uparm_{level + 5}_0")(x))
@@ -734,6 +794,49 @@ class UNet(CheckpointLayers):
                 )
             )
         return x if x.dtype == mx.float32 else x.astype(mx.float32)
+
+    def _first_level_slabs(self, x: NativeArray) -> tuple[NativeArray, NativeArray]:
+        """Run encoder level 0 in depth slabs; return ``(pooled, skip)``, evaluated.
+
+        Each slab is convolved with the neighboring slices its two convolutions
+        read, and only the slab's own slices are kept, so every voxel sees the
+        same inputs as in the whole-volume convolutions.
+        """
+        conv0 = self.layer(f"{self.prefix}_conv_downarm_0_0")
+        conv1 = self.layer(f"{self.prefix}_conv_downarm_0_1")
+        depth = int(x.shape[1])
+        skip: NativeArray | None = None
+        pooled: NativeArray | None = None
+        for start, stop, lo, hi in _depth_slabs(depth, self._slab_halo):
+            part = self._elu(conv0(x[:, lo:hi]))
+            activated, normalized = self._elu_bn_split(conv1(part), f"{self.prefix}_bn_down_0")
+            keep = slice(start - lo, stop - lo)
+            skip = _with_slab(skip, activated[:, keep], start, depth)
+            pooled = _with_slab(pooled, self.pool(normalized[:, keep]), start // 2, depth // 2)
+            _finish_slab(skip, pooled)
+        return cast("NativeArray", pooled), cast("NativeArray", skip)
+
+    def _last_level_slabs(self, x: NativeArray, skip: NativeArray | None) -> NativeArray:
+        """Run the full-resolution decoder level in depth slabs; return evaluated float32.
+
+        The upsampled input and its skip are concatenated one slab at a time, so
+        the concatenated full-resolution tensor is never stored whole.
+        """
+        conv0 = self.layer(f"{self.prefix}_conv_uparm_8_0")
+        conv1 = self.layer(f"{self.prefix}_conv_uparm_8_1")
+        depth = 2 * int(x.shape[1])
+        features: NativeArray | None = None
+        for start, stop, lo, hi in _depth_slabs(depth, self._slab_halo):
+            part = repeat_upsample(
+                x[:, lo // 2 : hi // 2], None if skip is None else skip[:, lo:hi]
+            )
+            part = self._elu(conv0(part))
+            part = self._elu_bn(conv1(part), f"{self.prefix}_bn_up_3")[:, start - lo : stop - lo]
+            if part.dtype != mx.float32:
+                part = part.astype(mx.float32)
+            features = _with_slab(features, part, start, depth)
+            _finish_slab(features)
+        return cast("NativeArray", features)
 
 
 class RobustSegmentation(nn.Module):
@@ -1327,11 +1430,12 @@ class SynthSegModel(nn.Module):
         Metal can keep an evaluation's temporary buffers until its command buffer
         completes, so evaluating the whole graph at once held every layer's
         temporaries together: over 30 GB on a 256x256x192 brain MR, against
-        21 GB with one network per evaluation. Evaluating each U-Net level, and
-        each full-resolution operation, before building the next keeps the peak
-        near the largest single layer (the 72-channel full-resolution decoder
-        convolution). The operations are unchanged, so results are bitwise
-        identical to evaluating ``__call__``.
+        21 GB with one network per evaluation. Evaluating each U-Net level
+        before building the next, and computing the two full-resolution levels
+        and the label probabilities one depth slab at a time, keeps the peak
+        near a network's probabilities plus one full-resolution feature map.
+        Each slab is convolved with the neighboring slices it reads, so results
+        are bitwise identical to evaluating ``__call__``.
 
         MLX's free-buffer cache is capped at 512 MiB while predicting and the caller's
         limit is restored afterwards. Staged evaluation frees buffers of many

@@ -22,7 +22,7 @@ Segment brain MRI or CT with SynthSeg in native MLX. Includes cortical parcellat
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `synthseg` | 424 MB | 4.8 GB | Apple M5 Max, 160×192×192 T1 MRI with cortical parcellation |
+| `synthseg` | 424 MB | 7.8 GB | Apple M5 Max, 192×256×256 T1 MRI with cortical parcellation |
 
 ## Install
 
