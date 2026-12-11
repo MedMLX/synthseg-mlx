@@ -7,7 +7,7 @@ Segment brain MRI or CT with SynthSeg in native MLX. Includes cortical parcellat
 [![PyPI](https://img.shields.io/pypi/v/synthseg-mlx)](https://pypi.org/project/synthseg-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/synthseg-mlx)](https://pypi.org/project/synthseg-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/synthseg-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/synthseg-mlx/blob/v0.5.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/synthseg-mlx/blob/v0.5.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/synthseg-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
@@ -29,7 +29,7 @@ Segment brain MRI or CT with SynthSeg in native MLX. Includes cortical parcellat
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "synthseg-mlx>=0.5.1"
+uv pip install "synthseg-mlx>=0.5.2"
 ```
 
 ## Run
@@ -197,4 +197,4 @@ For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-wor
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/synthseg-mlx/blob/v0.5.1/LICENSE). See [third-party notices](https://github.com/MedMLX/synthseg-mlx/blob/v0.5.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
+[Apache-2.0](https://github.com/MedMLX/synthseg-mlx/blob/v0.5.2/LICENSE). See [third-party notices](https://github.com/MedMLX/synthseg-mlx/blob/v0.5.2/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.

@@ -103,7 +103,7 @@ class RuntimeFacts(TypedDict):
     """Runtime record under ``details.runtime``: versions, device and stage timings.
 
     Timings are seconds; ``peak_memory_bytes`` is MLX's peak memory from the start of
-    execution through the network pass (postprocessing is not included).
+    execution through postprocessing and the output writes.
     ``source_revision`` is ``SYNTHSEG_REVISION`` for the standard variant and
     ``UPSTREAM_REVISION`` otherwise; ``volume_accumulator`` is float64 for every variant.
     """
@@ -513,7 +513,15 @@ def _execute(
     from medmlx_core.typing import MlxRuntime
 
     mlxc = import_mlx()
-    from synthseg_mlx.mlx_engine import predict_arrays
+    from synthseg_mlx import mlx_postprocess
+    from synthseg_mlx.mlx_engine import predict_arrays, prepare_network_input
+    from synthseg_mlx.mlx_model import PREDICT_CACHE_LIMIT, PROBABILITY_SLAB
+    from synthseg_mlx.mlx_postprocess import (
+        apply_parcellation_slab,
+        finalize_postprocess,
+        is_default_postprocess,
+        postprocess_segmentation,
+    )
 
     labels = select_labels(variant, parc=parc)
     mlxc.reset_peak_memory()
@@ -526,16 +534,116 @@ def _execute(
     )
     model_load_seconds = time.perf_counter() - loaded_started
     _write_tables(paths, labels, variant)
-    network_started = time.perf_counter()
-    predictions = predict_arrays(model, prepared.network_input)
-    network_seconds = time.perf_counter() - network_started
-    peak_memory_bytes = mlxc.get_peak_memory()
-    postprocess_started = time.perf_counter()
     posteriors_path = paths["posteriors"] if save_posteriors else None
-    details = _write_prediction(
-        image, source, paths, prepared, labels, predictions, variant, parc, posteriors_path
-    )
-    postprocessing_seconds = time.perf_counter() - postprocess_started
+    if not is_default_postprocess():
+        network_started = time.perf_counter()
+        segmentation, parcellation, quality = predict_arrays(model, prepared.network_input)
+        network_seconds = time.perf_counter() - network_started
+        postprocess_started = time.perf_counter()
+        # Posteriors stay on the GPU; only the outputs written below reach the host.
+        mask, posteriors, volumes = mlx_postprocess.postprocess_mlx(
+            segmentation,
+            parcellation if parc else None,
+            shape=prepared.shape,
+            pad_idx=prepared.pad_indices,
+            crop_idx=prepared.crop_indices,
+            labels_segmentation=labels.segmentation,
+            labels_parcellation=labels.parcellation,
+            aff=prepared.affine,
+            im_res=prepared.resolution,
+            topology_classes=labels.topology_classes,
+            fast=variant.fast,
+            v1=variant.v1,
+            return_posteriors=posteriors_path is not None,
+        )
+        # The device posteriors are not read again; free them before the host writes.
+        del segmentation, parcellation
+        mlxc.clear_cache()
+        details = _write_prediction(
+            image, source, paths, prepared, labels, mask, posteriors, volumes, quality,
+            variant, posteriors_path,
+        )
+        postprocessing_seconds = time.perf_counter() - postprocess_started
+    else:
+        previous_cache_limit = mlxc.set_cache_limit(PREDICT_CACHE_LIMIT)
+        try:
+            network_started = time.perf_counter()
+            image_arr = prepare_network_input(prepared.network_input)
+            segmentation, cortex_prediction = model.segmentation_predictions(
+                image_arr, bounded=True
+            )
+            mlxc.eval(segmentation)
+            if parc and model.parcellation is not None and cortex_prediction is not segmentation:
+                mlxc.eval(cortex_prediction)
+            qc_indices = model.qc_indices(segmentation)
+            if parc and model.parcellation is not None:
+                parc_input = model.parcellation_input(image_arr, cortex_prediction)
+                mlxc.eval(qc_indices, parc_input)
+            else:
+                parc_input = None
+                mlxc.eval(qc_indices)
+            del cortex_prediction
+            network_seconds = time.perf_counter() - network_started
+
+            postprocess_started = time.perf_counter()
+            # Stream segmentation postprocessing first so segmentation (1.66 GB) is freed
+            # before QC and parcellation execute.
+            state = postprocess_segmentation(
+                segmentation,
+                shape=prepared.shape,
+                pad_idx=prepared.pad_indices,
+                labels_segmentation=labels.segmentation,
+                topology_classes=labels.topology_classes,
+                fast=variant.fast,
+                return_posteriors=posteriors_path is not None,
+            )
+            del segmentation
+            postprocessing_seconds = time.perf_counter() - postprocess_started
+
+            qc_started = time.perf_counter()
+            quality = model.qc.score_indices(qc_indices, bounded=True)
+            mlxc.eval(quality)
+            del qc_indices
+            network_seconds += time.perf_counter() - qc_started
+
+            if parc_input is not None and model.parcellation is not None:
+                parc_started = time.perf_counter()
+                parc_features = model.parcellation.features(parc_input, bounded=True)
+                mlxc.eval(parc_features)
+                del parc_input
+                parc_labels = mlxc.array(labels.parcellation.astype(np.int32))
+                network_seconds += time.perf_counter() - parc_started
+                slab_step = max(PROBABILITY_SLAB, min(state.rows, 16))
+                for z0 in range(0, state.size[0], slab_step):
+                    z1 = min(z0 + slab_step, state.size[0])
+                    slab_started = time.perf_counter()
+                    slab_prob = model.parcellation.probability_slab(
+                        parc_features, state.low[0] + z0, state.low[0] + z1
+                    )
+                    apply_parcellation_slab(state, z0, z1, slab_prob, parc_labels)
+                    postprocessing_seconds += time.perf_counter() - slab_started
+                del parc_features, parc_labels
+
+            del image_arr
+            final_started = time.perf_counter()
+            mask, posteriors, volumes = finalize_postprocess(
+                state,
+                shape=prepared.shape,
+                crop_idx=prepared.crop_indices,
+                labels_segmentation=labels.segmentation,
+                aff=prepared.affine,
+                im_res=prepared.resolution,
+                v1=variant.v1,
+            )
+            mlxc.clear_cache()
+            details = _write_prediction(
+                image, source, paths, prepared, labels, mask, posteriors, volumes, quality,
+                variant, posteriors_path,
+            )
+            postprocessing_seconds += time.perf_counter() - final_started
+        finally:
+            mlxc.set_cache_limit(previous_cache_limit)
+    peak_memory_bytes = mlxc.get_peak_memory()
     runtime: RuntimeFacts = {
         "backend": "mlx",
         "mlx": version("mlx"),
@@ -676,36 +784,20 @@ def _write_prediction(
     paths: dict[str, Path],
     prepared: _PreparedImage,
     labels: LabelSelection,
-    predictions: tuple[NativeArray, NativeArray | None, NativeArray],
+    mask: LabelArray,
+    posteriors: RealArray | None,
+    volumes: RealArray,
+    quality: NativeArray,
     variant: SynthSegVariant,
-    parc: bool = True,
     posteriors_path: Path | None = None,
 ) -> OutputDetails:
-    """Postprocess, validate in memory, and write the mask, optional posteriors and tables."""
+    """Validate the postprocessed outputs in memory, then write them and the tables."""
 
     from synthseg_mlx._lab2im import utils
     from synthseg_mlx.labels import csv_header
     from synthseg_mlx.mlx_engine import qc_scores
-    from synthseg_mlx.mlx_postprocess import postprocess_mlx
 
     options = dict(robust=variant.robust, fast=variant.fast, v1=variant.v1)
-    segmentation, parcellation, quality = predictions
-    # Posteriors stay on the GPU; only the outputs written below reach the host.
-    mask, posteriors, volumes = postprocess_mlx(
-        segmentation,
-        parcellation if parc else None,
-        shape=prepared.shape,
-        pad_idx=prepared.pad_indices,
-        crop_idx=prepared.crop_indices,
-        labels_segmentation=labels.segmentation,
-        labels_parcellation=labels.parcellation,
-        aff=prepared.affine,
-        im_res=prepared.resolution,
-        topology_classes=labels.topology_classes,
-        fast=variant.fast,
-        v1=variant.v1,
-        return_posteriors=posteriors_path is not None,
-    )
     if not np.isfinite(mask).all() or not np.any(mask) or not np.equal(mask, np.round(mask)).all():
         raise ModelExecutionError("SynthSeg wrote an empty or invalid label map")
     names = label_names(v1=variant.v1)

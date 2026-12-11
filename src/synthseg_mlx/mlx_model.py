@@ -73,11 +73,14 @@ def _defer(value: NativeArray) -> NativeArray:
 
 
 _PREDICT_CACHE_LIMIT = 512 << 20
+PREDICT_CACHE_LIMIT = _PREDICT_CACHE_LIMIT
 # Depth slices turned into label probabilities per evaluation by the bounded predictor.
 _PROBABILITY_SLAB = 8
+PROBABILITY_SLAB = _PROBABILITY_SLAB
 # Depth slices of a full-resolution U-Net level computed per evaluation by the
 # bounded predictor. Even, so slab edges fall on pooling and upsampling pairs.
 _LEVEL_SLAB = 16
+_BLUR_SLAB = 32
 
 
 def _depth_slabs(depth: int, halo: int) -> Iterator[tuple[int, int, int, int]]:
@@ -193,6 +196,9 @@ class FastConv3d(nn.Conv3d):
         self._packed_cache = packed_cache
         self._fp16 = fp16
         self._fp16_pair: tuple[NativeArray, NativeArray, NativeArray, NativeArray] | None = None
+        self._split_cache: (
+            tuple[NativeArray, int, NativeArray, NativeArray, NativeArray] | None
+        ) = None
 
     def _fp16_params(self) -> tuple[NativeArray, NativeArray]:
         """Cache FP16 weight and bias casts keyed by current parameter objects."""
@@ -203,6 +209,71 @@ class FastConv3d(nn.Conv3d):
         bias_fp16 = self.bias.astype(mx.float16)
         self._fp16_pair = (self.weight, self.bias, weight_fp16, bias_fp16)
         return weight_fp16, bias_fp16
+
+    def _split_weights(self, c_skip: int) -> tuple[NativeArray, NativeArray, NativeArray]:
+        """Cache sliced skip/upsample weights and zero bias for fused decoder conv."""
+        cached = self._split_cache
+        if cached is not None and cached[0] is self.weight and cached[1] == c_skip:
+            return cached[2], cached[3], cached[4]
+        w_skip = mx.contiguous(self.weight[..., :c_skip]) if c_skip > 0 else self.weight
+        w_up = mx.contiguous(self.weight[..., c_skip:]) if c_skip > 0 else self.weight
+        zero_bias = mx.zeros(
+            (int(self.weight.shape[0]),), dtype=mx.float16 if self._fp16 else mx.float32
+        )
+        self._split_cache = (self.weight, c_skip, w_skip, w_up, zero_bias)
+        return w_skip, w_up, zero_bias
+
+    def upsample_concat_call(self, x: NativeArray, skip: NativeArray | None) -> NativeArray:
+        """Apply 2x nearest upsampling, skip concatenation, and 3x3x3 conv without repeat."""
+        if skip is not None and (
+            int(skip.shape[1]) != 2 * int(x.shape[1])
+            or int(skip.shape[2]) != 2 * int(x.shape[2])
+            or int(skip.shape[3]) != 2 * int(x.shape[3])
+        ):
+            return self(repeat_upsample(x, skip))
+        c_up = int(x.shape[-1])
+        c_skip = 0 if skip is None else int(skip.shape[-1])
+        c_out = int(self.weight.shape[0])
+        full_spatial = (2 * int(x.shape[1]), 2 * int(x.shape[2]), 2 * int(x.shape[3]))
+        low_spatial = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
+        dtype_bits = 16 if self._fp16 else 32
+        target_dtype = mx.float16 if self._fp16 else mx.float32
+        if not (
+            nax_available(mx)
+            and (self._fp16 or x.dtype == mx.float32)
+            and c_up >= 16
+            and c_out >= 16
+            and (skip is None or c_skip >= 16)
+            and low_spatial[1] * low_spatial[2] >= 16 * 16
+            and nax_conv3d_beneficial(full_spatial, c_up, c_out, dtype_bits=dtype_bits)
+            and (
+                skip is None
+                or nax_conv3d_beneficial(full_spatial, c_skip, c_out, dtype_bits=dtype_bits)
+            )
+        ):
+            return self(repeat_upsample(x, skip))
+
+        keep_fp16 = self._fp16 and x.dtype == mx.float16
+        x_in = x if x.dtype == target_dtype else x.astype(target_dtype)
+        bias_in = self._fp16_params()[1] if self._fp16 else self.bias
+        w_skip, w_up, zero_bias = self._split_weights(c_skip)
+        packed_up = self._packed_cache.get(
+            w_up, layout="ndhwc", upsample=True, dtype=target_dtype, mx=mx
+        )
+        if skip is None:
+            out = nax_conv3d(x_in, packed_up, bias_in, layout="ndhwc", upsample=True, mx=mx)
+        else:
+            skip_in = skip if skip.dtype == target_dtype else skip.astype(target_dtype)
+            packed_skip = self._packed_cache.get(
+                w_skip, layout="ndhwc", upsample=False, dtype=target_dtype, mx=mx
+            )
+            skip_out = nax_conv3d(skip_in, packed_skip, bias_in, layout="ndhwc", mx=mx)
+            out = nax_conv3d(
+                x_in, packed_up, zero_bias, layout="ndhwc", upsample=True, residual=skip_out, mx=mx
+            )
+        if self._fp16:
+            return out if keep_fp16 else out.astype(mx.float32)
+        return out
 
     def __call__(self, values: NativeArray) -> NativeArray:
         """Apply small-channel, M5 NAX, or fallback Conv3d over NDHWC tensors."""
@@ -500,6 +571,26 @@ out[i] = OT((e - mean[c]) * inv_std_w[c] + bias[c]);
 )
 
 
+class FastPointwiseConv3d(nn.Conv3d):
+    """1x1x1 NDHWC pointwise convolution lowered to a single GEMM with bias."""
+
+    def __init__(self, inputs: int, outputs: int, kernel: int) -> None:
+        super().__init__(inputs, outputs, kernel, padding=0)
+        self._weight_cache: tuple[NativeArray, NativeArray] | None = None
+
+    def _matrix(self) -> NativeArray:
+        cached = self._weight_cache
+        if cached is not None and cached[0] is self.weight:
+            return cached[1]
+        out_c, in_c = int(self.weight.shape[0]), int(self.weight.shape[-1])
+        w_t = mx.contiguous(mx.transpose(mx.reshape(self.weight, (out_c, in_c))))
+        self._weight_cache = (self.weight, w_t)
+        return w_t
+
+    def __call__(self, values: NativeArray) -> NativeArray:
+        return mx.matmul(values, self._matrix()) + self.bias
+
+
 class CheckpointLayers(nn.Module):
     """MLX layers whose names match the source graph."""
 
@@ -521,6 +612,8 @@ class CheckpointLayers(nn.Module):
         """Add a named native, NAX-accelerated, or compensated 3D convolution."""
         if self._accuracy_ops is not None:
             layer: NativeConv3d = CompensatedConv3d(inputs, outputs, kernel, self._accuracy_ops)
+        elif kernel == 1:
+            layer = FastPointwiseConv3d(inputs, outputs, kernel)
         elif kernel == 3:
             layer = FastConv3d(
                 inputs,
@@ -659,6 +752,11 @@ class UNet(CheckpointLayers):
         self.conv(f"{prefix}_likelihood", channels, labels, 1)
         self.pool = nn.MaxPool3d(2, stride=2)
 
+    def probability_slab(self, features: NativeArray, start: int, stop: int) -> NativeArray:
+        """Turn decoder ``features[:, start:stop]`` slices into label probabilities."""
+        likelihood = self.layer(f"{self.prefix}_likelihood")
+        return self._probabilities(likelihood(features[:, start:stop]))
+
     def __call__(self, x: NativeArray, *, bounded: bool = False) -> NativeArray:
         """Return per-voxel label probabilities.
 
@@ -670,11 +768,10 @@ class UNet(CheckpointLayers):
         if not bounded:
             return self._probabilities(self.logits(x))
         features = _evaluate(self._features(x, bounded=True))
-        likelihood = self.layer(f"{self.prefix}_likelihood")
         depth = int(features.shape[1])
         probabilities: NativeArray | None = None
         for start in range(0, depth, _PROBABILITY_SLAB):
-            part = self._probabilities(likelihood(features[:, start : start + _PROBABILITY_SLAB]))
+            part = self.probability_slab(features, start, min(start + _PROBABILITY_SLAB, depth))
             probabilities = _with_slab(probabilities, part, start, depth)
             _finish_slab(probabilities)
         return cast("NativeArray", probabilities)
@@ -746,6 +843,10 @@ class UNet(CheckpointLayers):
         """
         return self.layer(f"{self.prefix}_likelihood")(self._features(x, bounded=bounded))
 
+    def features(self, x: NativeArray, *, bounded: bool = False) -> NativeArray:
+        """Return the last decoder level's float32 activations."""
+        return self._features(x, bounded=bounded)
+
     def _features(self, x: NativeArray, *, bounded: bool = False) -> NativeArray:
         """Return the last decoder level's float32 activations."""
         settle = _evaluate if bounded else _defer
@@ -783,10 +884,15 @@ class UNet(CheckpointLayers):
                 x = self._last_level_slabs(x, skip)
                 del skip
                 continue
-            x = settle(repeat_upsample(x, skip))
-            # Release the skip once it is concatenated.
-            del skip
-            x = self._elu(self.layer(f"{self.prefix}_conv_uparm_{level + 5}_0")(x))
+            conv0 = self.layer(f"{self.prefix}_conv_uparm_{level + 5}_0")
+            if isinstance(conv0, FastConv3d):
+                x = settle(self._elu(conv0.upsample_concat_call(x, skip)))
+                del skip
+            else:
+                x = settle(repeat_upsample(x, skip))
+                # Release the skip once it is concatenated.
+                del skip
+                x = self._elu(conv0(x))
             x = settle(
                 self._elu_bn(
                     self.layer(f"{self.prefix}_conv_uparm_{level + 5}_1")(x),
@@ -827,10 +933,12 @@ class UNet(CheckpointLayers):
         depth = 2 * int(x.shape[1])
         features: NativeArray | None = None
         for start, stop, lo, hi in _depth_slabs(depth, self._slab_halo):
-            part = repeat_upsample(
-                x[:, lo // 2 : hi // 2], None if skip is None else skip[:, lo:hi]
-            )
-            part = self._elu(conv0(part))
+            x_slab = x[:, lo // 2 : hi // 2]
+            skip_slab = None if skip is None else skip[:, lo:hi]
+            if isinstance(conv0, FastConv3d):
+                part = self._elu(conv0.upsample_concat_call(x_slab, skip_slab))
+            else:
+                part = self._elu(conv0(repeat_upsample(x_slab, skip_slab)))
             part = self._elu_bn(conv1(part), f"{self.prefix}_bn_up_3")[:, start - lo : stop - lo]
             if part.dtype != mx.float32:
                 part = part.astype(mx.float32)
@@ -1453,6 +1561,53 @@ class SynthSegModel(nn.Module):
         finally:
             mx.set_cache_limit(previous)
 
+    def _blur_slabbed(self, x: NativeArray, *, parcellation: bool = False) -> NativeArray:
+        """Depth-slabbed counterpart of ``blur`` matching border zero-padding bitwise."""
+        if (not parcellation and not self.sigma) or self._accuracy_ops is not None:
+            return self.blur(x, parcellation=parcellation)
+        kernel = self.parcellation_kernel if parcellation else self.segmentation_kernel
+        radius = int(kernel.shape[0]) // 2
+        batch, depth, height, width, channels = x.shape
+        if depth <= _BLUR_SLAB:
+            return _evaluate(self.blur(x, parcellation=parcellation))
+        k_size = int(kernel.shape[0])
+        blurred: NativeArray | None = None
+        for start in range(0, depth, _BLUR_SLAB):
+            stop = min(start + _BLUR_SLAB, depth)
+            lo = max(0, start - radius)
+            hi = min(depth, stop + radius)
+            slab_d = hi - lo
+            part = _gaussian_blur(
+                inputs=[x[:, lo:hi], kernel],
+                template=list(dict(D=slab_d, H=height, W=width, C=channels, K=k_size).items()),
+                grid=(((width * channels + 255) // 256) * 256, slab_d * height, batch),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(batch, slab_d, height, width, channels)],
+                output_dtypes=[mx.float32],
+                stream=mx.gpu,
+            )[0][:, start - lo : stop - lo]
+            blurred = _with_slab(blurred, part, start, depth)
+            _finish_slab(blurred)
+        return cast("NativeArray", blurred)
+
+    def qc_indices(self, segmentation: NativeArray) -> NativeArray:
+        """Return cropped int32 QC label indices computed from segmentation posteriors."""
+        indices = mx.argmax(segmentation, axis=-1)
+        cropped = mx.stack([crop_for_qc(item, self.qc_shape) for item in indices])
+        return self.qc_labels[cropped]
+
+    def parcellation_input(self, image: NativeArray, cortex_prediction: NativeArray) -> NativeArray:
+        """Build the 3-channel parcellation input volume from binary cortex conditioning."""
+        cortex = self.cortex_labels[mx.argmax(cortex_prediction, axis=-1)]
+        return mx.concatenate(
+            [
+                image,
+                mx.logical_not(cortex)[..., None].astype(mx.float32),
+                cortex[..., None].astype(mx.float32),
+            ],
+            axis=-1,
+        )
+
     def _forward(
         self, image: NativeArray, *, bounded: bool
     ) -> tuple[NativeArray, NativeArray | None, NativeArray]:
@@ -1464,24 +1619,13 @@ class SynthSegModel(nn.Module):
         segmentation = settle(segmentation)
         if self.parcellation is not None:
             cortex_prediction = settle(cortex_prediction)
-        indices = mx.argmax(segmentation, axis=-1)
-
-        cropped = mx.stack([crop_for_qc(item, self.qc_shape) for item in indices])
-        qc_indices = self.qc_labels[cropped]
-        qc = settle(self.qc.score_indices(qc_indices, bounded=bounded))
+        qc = settle(self.qc.score_indices(self.qc_indices(segmentation), bounded=bounded))
 
         if self.parcellation is None:
             return segmentation, None, qc
-        cortex = self.cortex_labels[mx.argmax(cortex_prediction, axis=-1)]
-        parcellation_input = mx.concatenate(
-            [
-                image,
-                mx.logical_not(cortex)[..., None].astype(mx.float32),
-                cortex[..., None].astype(mx.float32),
-            ],
-            axis=-1,
+        parcellation = settle(
+            self.parcellation(self.parcellation_input(image, cortex_prediction), bounded=bounded)
         )
-        parcellation = settle(self.parcellation(parcellation_input, bounded=bounded))
         return segmentation, parcellation, qc
 
     def segmentation_predictions(
@@ -1493,10 +1637,8 @@ class SynthSegModel(nn.Module):
         copy whose argmax picks the cortex voxels that condition the parcellation network.
         They differ only for fast non-robust variants, where the cortex input is the
         smoothed prediction when parcellation is enabled and the reported one is raw.
-        Non-fast variants average the
-        image's and its left-right flipped pass.
+        Non-fast variants average the image's and its left-right flipped pass.
         """
-
         settle = _evaluate if bounded else _defer
         segmentation = self.segmentation(image, bounded=bounded)
         if self.variant.robust:
@@ -1504,12 +1646,37 @@ class SynthSegModel(nn.Module):
         if self.variant.fast:
             # Upstream retrieves unet_prediction for segmentation/QC, while the
             # cortex input to parcellation comes from the smoothed prediction.
-            return (
-                segmentation,
-                self.blur(segmentation) if self.parcellation is not None else segmentation,
-            )
+            if self.parcellation is None:
+                return segmentation, segmentation
+            blurred = self._blur_slabbed(segmentation) if bounded else self.blur(segmentation)
+            return segmentation, blurred
         # The first pass is stored before the flipped pass is built.
         segmentation = settle(segmentation)
+        if (
+            bounded
+            and self.variant is SynthSegVariant.STANDARD
+            and self._accuracy_ops is None
+            and isinstance(self.segmentation, UNet)
+        ):
+            # Stream Pass-2 probabilities per slab and average into segmentation in place,
+            # avoiding a second full 33-channel posterior buffer alongside Pass 1.
+            flipped_features = _evaluate(
+                self.segmentation.features(mx.flip(image, axis=1), bounded=True)
+            )
+            depth = int(flipped_features.shape[1])
+            for start in range(0, depth, _LEVEL_SLAB):
+                stop = min(start + _LEVEL_SLAB, depth)
+                part = mx.flip(
+                    self.segmentation.probability_slab(flipped_features, start, stop), axis=1
+                )[..., self.flip_indices]
+                dst0, dst1 = depth - stop, depth - start
+                avg = (segmentation[:, dst0:dst1] + part) * 0.5
+                segmentation = _with_slab(segmentation, avg, dst0, depth)
+                _finish_slab(segmentation)
+            del flipped_features
+            blurred = self._blur_slabbed(segmentation)
+            del segmentation
+            return blurred, blurred
         # Flip augmentation: axis 1 of NDHWC is the first spatial axis, left-right after
         # RAS alignment. flip_indices swaps each label with its contralateral twin.
         flipped = self.segmentation(mx.flip(image, axis=1), bounded=bounded)
@@ -1519,8 +1686,9 @@ class SynthSegModel(nn.Module):
             segmentation = self.blur((segmentation + flipped) * 0.5)
         else:
             # Compensated precision and the v1 variant retain upstream smoothing before the mean.
-            segmentation = self.blur(segmentation)
-            flipped = mx.flip(self.blur(flipped), axis=1)[..., self.flip_indices]
+            segmentation = self._blur_slabbed(segmentation) if bounded else self.blur(segmentation)
+            flipped_blurred = self._blur_slabbed(flipped) if bounded else self.blur(flipped)
+            flipped = mx.flip(flipped_blurred, axis=1)[..., self.flip_indices]
             segmentation = (segmentation + flipped) * 0.5
         return segmentation, segmentation
 

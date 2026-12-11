@@ -13,6 +13,8 @@ in float32, which on a 1 mm brain volume moves volumes by up to tens of 0.001 mm
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import cast
 
@@ -111,37 +113,46 @@ def _slabs(depth: int, rows: int) -> list[tuple[int, int]]:
     return [(z, min(z + rows, depth)) for z in range(0, depth, rows)]
 
 
-def postprocess_mlx(
+def _largest_components_batch(masks: Sequence[mx.array]) -> list[mx.array]:
+    """Compute SciPy 6-connected largest components across independent class masks in parallel."""
+    hosts = [cast(BoolArray, np.array(mask)) for mask in masks]
+    if len(hosts) <= 1:
+        results = [processing.largest_component(h) for h in hosts]
+    else:
+        with ThreadPoolExecutor(max_workers=min(len(hosts), 8)) as pool:
+            results = list(pool.map(processing.largest_component, hosts))
+    return [mx.array(res.view(np.uint8)).astype(mx.bool_) for res in results]
+
+
+@dataclass
+class _SegPostprocessState:
+    """Intermediate host/device state between segmentation and parcellation postprocessing."""
+
+    low: tuple[int, int, int]
+    size: tuple[int, int, int]
+    rows: int
+    labels: LabelArray
+    cropped: RealArray | None
+    seg_sums: list[mx.array]
+    parc_sums: list[mx.array] = field(default_factory=lambda: list[mx.array]())
+
+
+def postprocess_segmentation(
     post_patch_seg: mx.array,
-    post_patch_parc: mx.array | None,
+    *,
     shape: Sequence[int],
     pad_idx: IndexArray,
-    crop_idx: IndexArray | None,
     labels_segmentation: IndexArray,
-    labels_parcellation: IndexArray,
-    aff: DoubleArray,
-    im_res: RealArray,
-    fast: bool,
     topology_classes: IndexArray | None,
-    v1: bool,
-    return_posteriors: bool = True,
-) -> tuple[LabelArray, RealArray | None, RealArray]:
-    """GPU ``processing.postprocess``: same arguments (MLX posteriors) and outputs.
-
-    Returns host arrays: the int32 label map, float32 posteriors (when
-    ``return_posteriors``) and the rounded mm^3 volume row, computed in float64 for
-    every variant, so there is no ``volume_dtype`` option.
-
-    Only the 3D brain and topological-class masks span the whole grid, so
-    connectivity matches the reference. Per-channel work runs in slabs of about
-    ``_SLAB_VOXELS`` voxels along the first axis, which bounds the device memory
-    added to the network outputs to a few slab-sized copies.
-    """
+    fast: bool,
+    return_posteriors: bool = False,
+) -> _SegPostprocessState:
+    """Run segmentation mask extraction, topology cleanup, and per-slab normalization."""
+    del shape  # Reserved for caller symmetry with crop pasting in finalize_postprocess.
     seg = mx.squeeze(post_patch_seg)
-    parc = None if post_patch_parc is None else mx.squeeze(post_patch_parc)
     cleanup = not fast and topology_classes is not None
-    low = [int(v) for v in pad_idx[:3]]
-    size = [int(pad_idx[a + 3]) - low[a] for a in range(3)]
+    low = (int(pad_idx[0]), int(pad_idx[1]), int(pad_idx[2]))
+    size = (int(pad_idx[3]) - low[0], int(pad_idx[4]) - low[1], int(pad_idx[5]) - low[2])
     rows = max(1, _SLAB_VOXELS // (seg.shape[1] * seg.shape[2]))
     eval_ = cast(MlxRuntime, mx).eval
 
@@ -152,7 +163,7 @@ def postprocess_mlx(
         if cleanup
         else seg[low[0] : low[0] + size[0], low[1] : low[1] + size[1], low[2] : low[2] + size[2]]
     )
-    origin = low if cleanup else [0, 0, 0]
+    origin = low if cleanup else (0, 0, 0)
 
     def foreground(z0: int, z1: int) -> mx.array:
         return mx.sum(grid[z0:z1, ..., 1:].astype(mx.float32), axis=-1) > 0.25
@@ -181,16 +192,14 @@ def postprocess_mlx(
             for part, channels in zip(parts, members, strict=True):
                 part.append(mx.any(mx.take(kept, channels, axis=-1), axis=-1))
             eval_(*(part[-1] for part in parts))
-        columns += [largest_component(mx.concatenate(part)) for part in parts]
+        columns += _largest_components_batch([mx.concatenate(part) for part in parts])
     masks = mx.stack(columns, axis=-1)
     channel_class = mx.array(class_index)
     seg_labels = mx.array(labels_segmentation.astype(np.int32))
-    parc_labels = mx.array(labels_parcellation.astype(np.int32))
 
     labels = np.empty(size, dtype=np.int32)
     cropped = np.empty([*size, seg.shape[-1]], dtype=np.float32) if return_posteriors else None
     seg_sums: list[mx.array] = []
-    parc_sums: list[mx.array] = []
     for z0, z1 in _slabs(size[0], rows):
         window = (
             slice(low[0] + z0, low[0] + z1),
@@ -215,34 +224,70 @@ def postprocess_mlx(
         post = _normalize(mx.multiply(post, keep))
         slab = mx.take(seg_labels, mx.argmax(post, axis=-1))
         seg_sums.append(_block_sums(post[..., 1:]))
-        if parc is not None:
-            cortex = mx.logical_or(mx.equal(slab, 3), mx.equal(slab, 42))
-            parcels = parc[window].astype(mx.float32)
-            parcels = _normalize(
-                mx.concatenate(
-                    [mx.logical_not(cortex)[..., None].astype(mx.float32), parcels[..., 1:]],
-                    axis=-1,
-                )
-            )
-            slab = mx.where(cortex, mx.take(parc_labels, mx.argmax(parcels, axis=-1)), slab)
-            parc_sums.append(_block_sums(parcels[..., 1:]))
-        eval_(slab, seg_sums[-1], *parc_sums[-1:], *([post] if cropped is not None else []))
+        eval_(slab, seg_sums[-1], *([post] if cropped is not None else []))
         labels[z0:z1] = np.array(slab)
         if cropped is not None:
             cropped[z0:z1] = np.array(post)
+    return _SegPostprocessState(
+        low=low, size=size, rows=rows, labels=labels, cropped=cropped, seg_sums=seg_sums
+    )
 
-    # paste patches back to matrix of original image size, then align prediction
-    # back to first orientation, as the reference does on the host
-    posteriors = cropped
+
+def apply_parcellation_slab(
+    state: _SegPostprocessState,
+    z0: int,
+    z1: int,
+    parc_slab: mx.array,
+    parc_labels: mx.array,
+) -> None:
+    """Apply cortical parcellation posteriors for cropped depth range ``[z0, z1)``."""
+    eval_ = cast(MlxRuntime, mx).eval
+    if parc_slab.ndim == 5:
+        parcels = parc_slab[
+            0,
+            :,
+            state.low[1] : state.low[1] + state.size[1],
+            state.low[2] : state.low[2] + state.size[2],
+        ].astype(mx.float32)
+    else:
+        parcels = parc_slab.astype(mx.float32)
+    slab = mx.array(state.labels[z0:z1])
+    cortex = mx.logical_or(mx.equal(slab, 3), mx.equal(slab, 42))
+    parcels = _normalize(
+        mx.concatenate(
+            [mx.logical_not(cortex)[..., None].astype(mx.float32), parcels[..., 1:]],
+            axis=-1,
+        )
+    )
+    updated = mx.where(cortex, mx.take(parc_labels, mx.argmax(parcels, axis=-1)), slab)
+    sums = _block_sums(parcels[..., 1:])
+    eval_(updated, sums)
+    state.labels[z0:z1] = np.array(updated)
+    state.parc_sums.append(sums)
+
+
+def finalize_postprocess(
+    state: _SegPostprocessState,
+    *,
+    shape: Sequence[int],
+    crop_idx: IndexArray | None,
+    labels_segmentation: IndexArray,
+    aff: DoubleArray,
+    im_res: RealArray,
+    v1: bool,
+) -> tuple[LabelArray, RealArray | None, RealArray]:
+    """Paste crop indices, align back to reference orientation, and report float64 volumes."""
+    labels = state.labels
+    posteriors = state.cropped
     if crop_idx is not None:
         crop = tuple(slice(int(crop_idx[a]), int(crop_idx[a + 3])) for a in range(3))
         seg_map = np.zeros(shape=shape, dtype=np.int32)
         seg_map[crop] = labels
         labels = seg_map
-        if cropped is not None:
-            posteriors = np.zeros(shape=[*shape, cropped.shape[-1]], dtype=np.float32)
+        if state.cropped is not None:
+            posteriors = np.zeros(shape=[*shape, state.cropped.shape[-1]], dtype=np.float32)
             posteriors[..., 0] = 1
-            posteriors[crop] = cropped
+            posteriors[crop] = state.cropped
     label_map = edit_volumes.align_volume_to_ref(
         labels, np.eye(4), aff_ref=aff, n_dims=3, return_copy=False
     )
@@ -257,9 +302,73 @@ def postprocess_mlx(
         blocks = [cast(FloatArray, np.array(block)) for block in sums]
         return np.concatenate(blocks).astype(np.float64).sum(axis=0)
 
-    volumes_parc = total(parc_sums) if parc_sums else None
+    volumes_parc = total(state.parc_sums) if state.parc_sums else None
     return (
         label_map,
         cast(RealArray | None, posteriors),
-        report_volumes(total(seg_sums), volumes_parc, labels_segmentation, im_res, v1),
+        report_volumes(total(state.seg_sums), volumes_parc, labels_segmentation, im_res, v1),
     )
+
+
+def postprocess_mlx(
+    post_patch_seg: mx.array,
+    post_patch_parc: mx.array | None,
+    shape: Sequence[int],
+    pad_idx: IndexArray,
+    crop_idx: IndexArray | None,
+    labels_segmentation: IndexArray,
+    labels_parcellation: IndexArray,
+    aff: DoubleArray,
+    im_res: RealArray,
+    fast: bool,
+    topology_classes: IndexArray | None,
+    v1: bool,
+    return_posteriors: bool = True,
+) -> tuple[LabelArray, RealArray | None, RealArray]:
+    """GPU ``processing.postprocess``: same arguments (MLX posteriors) and outputs.
+
+    Returns host arrays: the int32 label map, float32 posteriors (when
+    ``return_posteriors``) and the rounded mm^3 volume row, computed in float64 for
+    every variant, so there is no ``volume_dtype`` option.
+
+    Only the 3D brain and topological-class masks span the whole grid, so
+    connectivity matches the reference. Per-channel work runs in slabs of about
+    ``_SLAB_VOXELS`` voxels along the first axis, which bounds the device memory
+    added to the network outputs to a few slab-sized copies.
+    """
+    state = postprocess_segmentation(
+        post_patch_seg,
+        shape=shape,
+        pad_idx=pad_idx,
+        labels_segmentation=labels_segmentation,
+        topology_classes=topology_classes,
+        fast=fast,
+        return_posteriors=return_posteriors,
+    )
+    parc = None if post_patch_parc is None else mx.squeeze(post_patch_parc)
+    if parc is not None:
+        parc_labels = mx.array(labels_parcellation.astype(np.int32))
+        for z0, z1 in _slabs(state.size[0], state.rows):
+            window = (
+                slice(state.low[0] + z0, state.low[0] + z1),
+                slice(state.low[1], state.low[1] + state.size[1]),
+                slice(state.low[2], state.low[2] + state.size[2]),
+            )
+            apply_parcellation_slab(state, z0, z1, parc[window], parc_labels)
+    return finalize_postprocess(
+        state,
+        shape=shape,
+        crop_idx=crop_idx,
+        labels_segmentation=labels_segmentation,
+        aff=aff,
+        im_res=im_res,
+        v1=v1,
+    )
+
+
+_DEFAULT_POSTPROCESS_MLX = postprocess_mlx
+
+
+def is_default_postprocess() -> bool:
+    """Return whether ``postprocess_mlx`` has not been monkeypatched."""
+    return postprocess_mlx is _DEFAULT_POSTPROCESS_MLX
