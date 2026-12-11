@@ -1,16 +1,18 @@
 <div align="center">
 
-# synthseg-mlx
+# SynthSeg
 
 Segment brain MRI or CT with SynthSeg in native MLX. Includes cortical parcellation, structure volumes and QC scores.
 
-[![PyPI](https://img.shields.io/pypi/v/synthseg-mlx)](https://pypi.org/project/synthseg-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/synthseg-mlx)](https://pypi.org/project/synthseg-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/synthseg-mlx?color=555555)](https://pypi.org/project/synthseg-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/synthseg-mlx?color=555555)](https://pypi.org/project/synthseg-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/synthseg-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/synthseg-mlx/blob/v0.5.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/synthseg-mlx/blob/v0.5.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/synthseg-mlx)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/synthseg-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+
+[Model guide](https://medmlx.org/models/synthseg-mlx/) · [Weights](https://huggingface.co/MedMLX/synthseg-mlx) · [Original model](https://github.com/BBillot/SynthSeg)
 
 <img src="https://raw.githubusercontent.com/MedMLX/synthseg-mlx/main/docs/example.png" alt="SynthSeg cortical parcellation in axial and coronal brain MRI" width="100%">
 
