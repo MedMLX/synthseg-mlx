@@ -466,6 +466,58 @@ def test_unet_depth_slabs_match_whole_volume(
     )
 
 
+def test_flipped_slabs_match_whole_volume_posteriors() -> None:
+    """Keep depth placement and left-right label swapping across three decoder slabs."""
+    mx.random.seed(142)
+    model = SynthSegModel(
+        np.array([0, 2, 3, 42], dtype=np.int32),
+        np.array([0, 1001, 2001], dtype=np.int32),
+        np.array([0, 1, 2, 2], dtype=np.int32),
+        np.array([0, 1, 3, 2], dtype=np.int32),
+        qc_shape=16, features=4, parc=False,
+    )
+    image = mx.random.uniform(-1.0, 1.0, (1, 48, 16, 32, 1))
+    bounded, _ = model.segmentation_predictions(image, bounded=True)
+    whole, _ = model.segmentation_predictions(image)
+    mlxc.eval(bounded, whole)
+    np.testing.assert_array_equal(
+        np.asarray(bounded).view(np.uint32), np.asarray(whole).view(np.uint32)
+    )
+
+
+def test_full_width_qc_convolution_preserves_native_scores() -> None:
+    """The 5³ quality-control convolution preserves every score bit."""
+    mx.random.seed(39)
+    qc = QCNet(labels=6, features=24)
+    qc.eval()
+    indices = mx.array(np.random.default_rng(39).integers(0, 6, (1, 16, 16, 32), np.int32))
+    bounded = qc.score_indices(indices, bounded=True)
+    native = qc.score_indices(indices)
+    mlxc.eval(bounded, native)
+    np.testing.assert_array_equal(
+        np.asarray(bounded).view(np.uint32), np.asarray(native).view(np.uint32)
+    )
+
+
+@pytest.mark.parametrize("width", [32, 48])
+def test_full_width_slab_probabilities_match_native_conv3d(
+    monkeypatch: pytest.MonkeyPatch, width: int,
+) -> None:
+    """Exercise both strip widths, including the halo where decoder slabs meet."""
+    monkeypatch.setenv("MEDMLX_NAX_CONV", "0")
+    mx.random.seed(17)
+    net = UNet(1, 33, "unet", features=24)
+    net.eval()
+    mlxc.eval(net.parameters())
+    image = mx.random.uniform(-1.0, 1.0, (1, 48, 16, width, 1))
+    bounded = net(image, bounded=True)
+    whole = net(image)
+    mlxc.eval(bounded, whole)
+    np.testing.assert_array_equal(
+        np.asarray(bounded).view(np.uint32), np.asarray(whole).view(np.uint32)
+    )
+
+
 def test_batch_norm_inv_std_weight_reflects_in_place_updates() -> None:
     """In-place slice mutations on BatchNorm3d.weight must not return stale scales."""
     from synthseg_mlx.mlx_model import BatchNorm3d
