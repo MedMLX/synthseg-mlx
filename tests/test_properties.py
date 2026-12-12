@@ -485,6 +485,26 @@ def test_flipped_slabs_match_whole_volume_posteriors() -> None:
     )
 
 
+def test_parcellation_input_uses_first_winning_channel() -> None:
+    """Ties and NaNs spanning channel 32 must preserve left/right cortex conditioning."""
+    labels = np.arange(33, dtype=np.int32)
+    model = SynthSegModel(
+        labels, np.array([0, 1001, 2001], dtype=np.int32), labels % 2, labels, features=4,
+    )
+    scores = np.zeros((6, 33), dtype=np.float32)
+    scores[0, [3, 32]] = 1
+    scores[1, [3, 32]] = np.nan
+    scores[2, 3] = 1
+    scores[2, 32] = np.nan
+    scores[3, [1, 3]] = 1
+    scores[4, :] = np.nan
+    scores[5, 3] = 1
+    image = mx.zeros((1, 1, 1, 6, 1))
+    inputs = model.parcellation_input(image, mx.array(scores[None, None, None]))
+    cortex = np.asarray(inputs, dtype=np.float32)[0, 0, 0, :, 2]
+    np.testing.assert_array_equal(cortex, [1, 1, 0, 0, 0, 1])
+
+
 def test_full_width_qc_convolution_preserves_native_scores() -> None:
     """The 5³ quality-control convolution preserves every score bit."""
     mx.random.seed(39)
@@ -499,17 +519,17 @@ def test_full_width_qc_convolution_preserves_native_scores() -> None:
     )
 
 
-@pytest.mark.parametrize("width", [32, 48])
+@pytest.mark.parametrize(("batch", "width"), [(2, 32), (1, 48)])
 def test_full_width_slab_probabilities_match_native_conv3d(
-    monkeypatch: pytest.MonkeyPatch, width: int,
+    monkeypatch: pytest.MonkeyPatch, batch: int, width: int,
 ) -> None:
-    """Exercise both strip widths, including the halo where decoder slabs meet."""
+    """Check both strip widths, slab halos and the second volume's depth offsets."""
     monkeypatch.setenv("MEDMLX_NAX_CONV", "0")
     mx.random.seed(17)
     net = UNet(1, 33, "unet", features=24)
     net.eval()
     mlxc.eval(net.parameters())
-    image = mx.random.uniform(-1.0, 1.0, (1, 48, 16, width, 1))
+    image = mx.random.uniform(-1.0, 1.0, (batch, 48, 16, width, 1))
     bounded = net(image, bounded=True)
     whole = net(image)
     mlxc.eval(bounded, whole)

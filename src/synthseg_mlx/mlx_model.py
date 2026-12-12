@@ -35,6 +35,7 @@ from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_c
 from medmlx_core.typing import ArrayLayer, MlxRuntime, NeuralRuntime
 from medmlx_core.weights import load_tensors
 
+from synthseg_mlx._posterior import posterior_indices
 from synthseg_mlx._typing import IndexArray
 from synthseg_mlx.variants import Precision, SynthSegVariant, parse_variant
 
@@ -318,13 +319,15 @@ _direct_conv = mx.fast.metal_kernel(
     header="#include <metal_simdgroup_matrix>\n",
     source=r"""
     const uint first = (thread_position_in_grid.x / 32) * (8 * M);
-    if (first >= B * D * H * W) return;
+    if (first >= B * OUT_D * H * W) return;
     const uint lane = thread_index_in_simdgroup;
     const uint row = ((lane / 4) & 4) + ((lane / 2) % 4);
     const uint pair = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
     const int x0 = int(first % W + row);
-    const int y0 = int(first / W % H), z0 = int(first / (W * H) % D);
-    const uint batch = first / (W * H * D);
+    // Read the input halo but emit only the requested depth interval.
+    const int y0 = int(first / W % H), z0 = int(first / (W * H) % OUT_D) + START;
+    const uint batch = first / (W * H * OUT_D);
+    const uint fine_channels = CIN < C ? CIN : C;
     // Each SIMD group owns M x (C/8) output fragments. Keep the running
     // products in pairs of registers between 8-channel matrix operations.
     float2 acc[M][C/8];
@@ -351,7 +354,7 @@ _direct_conv = mx.fast.metal_kernel(
                     if (valid && uint(x) < W) {
                         if (k < C) {
                             uint p = ((batch * D + z) * H + y) * W + x;
-                            v = *(device const float2*)(skip + p * C + k + pair);
+                            v = *(device const float2*)(skip + p * fine_channels + k + pair);
                         } else {
                             // Decoder inputs follow the skip after a nearest 2x resize.
                             uint p = ((batch * (D/2) + z/2) * (H/2) + y/2) * (W/2) + x/2;
@@ -728,52 +731,64 @@ class CheckpointLayers(nn.Module):
 
     def _direct_convolution(
         self, layer: ArrayLayer, x: NativeArray, skip: NativeArray | None = None,
+        *, keep: slice = slice(None),
     ) -> NativeArray:
-        """Apply a bounded convolution, optionally with a decoder skip.
+        """Return the requested depth range from a bounded convolution.
 
-        For the widest grids, avoid MLX's padding from 24 channels to 32.
-        Read coarse decoder features directly to avoid expanding and
-        concatenating them with their 24- or 48-channel skip.
+        Tile both 24- and 48-channel layers exactly, including the encoder's
+        24-to-48 expansion. In the decoder, read coarse features directly
+        instead of expanding them and concatenating them with the skip.
         """
         fine = x if skip is None else skip
-        batch, depth, height, width, channels = fine.shape
-        inputs = channels if skip is None else 3 * channels
+        batch, depth, height, width, fine_channels = fine.shape
+        inputs = fine_channels if skip is None else 3 * fine_channels
         kernel = 5 if isinstance(layer, NaxConv5x5x5) else 3
         if (
             isinstance(layer, (FastConv3d, NaxConv5x5x5))
             and not layer.training
             and not self._fp16_conv3d
-            and (channels == 24 or (channels == 48 and skip is not None))
+            and fine_channels in (24, 48)
+            and (channels := layer.weight.shape[0]) in (fine_channels, 48)
             and width % 16 == 0
             and (skip is None or (
-                x.shape == (batch, depth // 2, height // 2, width // 2, 2 * channels)
+                channels == fine_channels
+                and x.shape == (batch, depth // 2, height // 2, width // 2, 2 * channels)
                 and depth % 2 == height % 2 == 0
             ))
-            and fine.size < 1 << 32
+            and batch * depth * height * width * channels < 1 << 32
             and layer.weight.shape == (channels, kernel, kernel, kernel, inputs)
             and fine.dtype == x.dtype == layer.weight.dtype == layer.bias.dtype == mx.float32
             # M1 through M4 use full FP32. A disabled NAX path on newer GPUs
             # does not establish which precision MLX initialized.
             and re.fullmatch(r"applegpu_g1[3-6][a-z]*", str(mx.device_info().get("architecture")))
         ):
+            start, stop, _ = keep.indices(depth)
+            out_depth = stop - start
             fragments = 4 if channels == 24 and width % 32 == 0 else 2
             return _direct_conv(
                 inputs=[fine, x, mx.transpose(layer.weight, (1, 2, 3, 4, 0)), layer.bias],
                 template=list(dict(
                     B=batch, D=depth, H=height, W=width, C=channels,
-                    CIN=inputs, K=kernel, M=fragments,
+                    CIN=inputs, K=kernel, M=fragments, START=start, OUT_D=out_depth,
                 ).items()),
-                grid=(batch * depth * height * width // (8 * fragments) * 32, 1, 1),
+                grid=(batch * out_depth * height * width // (8 * fragments) * 32, 1, 1),
                 threadgroup=(128, 1, 1),
-                output_shapes=[fine.shape],
+                output_shapes=[(batch, out_depth, height, width, channels)],
                 output_dtypes=[mx.float32],
                 stream=mx.gpu,
             )[0]
         if skip is None:
-            return layer(x)
-        if isinstance(layer, FastConv3d):
-            return layer.upsample_concat_call(x, skip)
-        return layer(repeat_upsample(x, skip))
+            result = layer(x)
+        elif isinstance(layer, FastConv3d):
+            result = layer.upsample_concat_call(x, skip)
+        else:
+            result = layer(repeat_upsample(x, skip))
+        return result[:, keep]
+
+    def _convolve(self, name: str, x: NativeArray, *, direct: bool) -> NativeArray:
+        """Use the direct kernel at the wide spatial levels of bounded inference."""
+        layer = self.layer(name)
+        return self._direct_convolution(layer, x) if direct else layer(x)
 
 
 class BatchNorm3d(nn.Module):
@@ -1014,12 +1029,13 @@ class UNet(CheckpointLayers):
                 skips.append(skip)
                 del skip
                 continue
-            x = self._elu(self.layer(f"{self.prefix}_conv_downarm_{level}_0")(x))
+            direct = bounded and level == 1
+            x = self._elu(self._convolve(f"{self.prefix}_conv_downarm_{level}_0", x, direct=direct))
             # Finish the two largest unslabbed convolutions separately so
             # their activations do not stay live through skip normalization.
             if slabbed and level == 1:
                 mx.eval(x)
-            conv1 = self.layer(f"{self.prefix}_conv_downarm_{level}_1")(x)
+            conv1 = self._convolve(f"{self.prefix}_conv_downarm_{level}_1", x, direct=direct)
             if slabbed and level == 1:
                 del x
                 mx.eval(conv1)
@@ -1057,7 +1073,9 @@ class UNet(CheckpointLayers):
                 x = self._elu(conv0(x))
             x = settle(
                 self._elu_bn(
-                    self.layer(f"{self.prefix}_conv_uparm_{level + 5}_1")(x),
+                    self._convolve(
+                        f"{self.prefix}_conv_uparm_{level + 5}_1", x, direct=bounded and level == 2,
+                    ),
                     f"{self.prefix}_bn_up_{level}",
                 )
             )
@@ -1077,12 +1095,12 @@ class UNet(CheckpointLayers):
         pooled: NativeArray | None = None
         for start, stop, lo, hi in _depth_slabs(depth, self._slab_halo):
             part = self._elu(conv0(x[:, lo:hi]))
-            activated, normalized = self._elu_bn_split(
-                self._direct_convolution(conv1, part), f"{self.prefix}_bn_down_0",
-            )
             keep = slice(start - lo, stop - lo)
-            skip = _with_slab(skip, activated[:, keep], start, depth)
-            pooled = _with_slab(pooled, self.pool(normalized[:, keep]), start // 2, depth // 2)
+            activated, normalized = self._elu_bn_split(
+                self._direct_convolution(conv1, part, keep=keep), f"{self.prefix}_bn_down_0",
+            )
+            skip = _with_slab(skip, activated, start, depth)
+            pooled = _with_slab(pooled, self.pool(normalized), start // 2, depth // 2)
             _finish_slab(skip, pooled)
         return cast("NativeArray", pooled), cast("NativeArray", skip)
 
@@ -1101,14 +1119,20 @@ class UNet(CheckpointLayers):
             x_slab = x[:, lo // 2 : hi // 2]
             skip_slab = None if skip is None else skip[:, lo:hi]
             if skip_slab is not None:
-                part = self._elu(self._direct_convolution(conv0, x_slab, skip_slab))
+                # The second convolution reads just one kernel radius on each side.
+                radius = self._slab_halo // 2
+                first = max(lo, start - radius)
+                keep = slice(first - lo, stop + radius - lo)
+                part = self._elu(self._direct_convolution(conv0, x_slab, skip_slab, keep=keep))
+                lo = first
             elif isinstance(conv0, FastConv3d):
                 part = self._elu(conv0.upsample_concat_call(x_slab, skip_slab))
             else:
                 part = self._elu(conv0(repeat_upsample(x_slab, skip_slab)))
+            keep = slice(start - lo, stop - lo)
             part = self._elu_bn(
-                self._direct_convolution(conv1, part), f"{self.prefix}_bn_up_3",
-            )[:, start - lo : stop - lo]
+                self._direct_convolution(conv1, part, keep=keep), f"{self.prefix}_bn_up_3",
+            )
             if part.dtype != mx.float32:
                 part = part.astype(mx.float32)
             yield start, part
@@ -1164,7 +1188,7 @@ class RobustSegmentation(nn.Module):
     def hard_groups(self, probabilities: NativeArray) -> NativeArray:
         """Argmax over the last axis, one-hot encoded back to ``groups`` float32 channels."""
 
-        indices = mx.argmax(probabilities, axis=-1)
+        indices = posterior_indices(probabilities)
         return (indices[..., None] == mx.arange(self.groups)).astype(mx.float32)
 
     def __call__(self, image: NativeArray, *, bounded: bool = False) -> NativeArray:
@@ -1328,17 +1352,17 @@ class QCNet(CheckpointLayers):
         """Finish a QC block with its second convolution and residual pooling."""
         # At full resolution, finish the main convolution before allocating the
         # residual branch, then finish pooling before evaluating lower levels.
-        settle = _evaluate if bounded else _defer
-        conv = self.layer(f"qc_conv_downarm_{level}_1")
-        x = settle(self._direct_convolution(conv, x) if bounded and level == 0 else conv(x))
+        settle = _evaluate if bounded and level == 0 else _defer
+        x = settle(self._convolve(f"qc_conv_downarm_{level}_1", x, direct=bounded and level <= 1))
         return settle(self._norm_pool(x, residual, level))
 
     def _forward(self, x: NativeArray, start: int, *, bounded: bool = False) -> NativeArray:
         """Run remaining QC blocks and average regional scores spatially."""
         for level in range(start, 4):
-            residual = nn.relu(self.layer(f"qc_expand_down_merge_{level}")(x))
-            x = nn.relu(self.layer(f"qc_conv_downarm_{level}_0")(x))
-            x = self._finish_block(x, residual, level, bounded=bounded and level == 0)
+            direct = bounded and level == 1
+            residual = nn.relu(self._convolve(f"qc_expand_down_merge_{level}", x, direct=direct))
+            x = nn.relu(self._convolve(f"qc_conv_downarm_{level}_0", x, direct=direct))
+            x = self._finish_block(x, residual, level, bounded=bounded)
         x = nn.relu(self.layer("qc_final_conv_0")(x))
         x = nn.relu(self.layer("qc_final_conv_1")(x))
         return x.mean(axis=(1, 2, 3))
@@ -1391,7 +1415,7 @@ class QCNet(CheckpointLayers):
             self._class_convolve("qc_conv_downarm_0_0", indices, relu=True),
             residual, 0, bounded=bounded,
         )
-        return self._forward(pooled, 1)
+        return self._forward(pooled, 1, bounded=bounded)
 
 
 def crop_for_qc(indices: NativeArray, target: int = 224) -> NativeArray:
@@ -1765,13 +1789,13 @@ class SynthSegModel(nn.Module):
 
     def qc_indices(self, segmentation: NativeArray) -> NativeArray:
         """Return cropped int32 QC label indices computed from segmentation posteriors."""
-        indices = mx.argmax(segmentation, axis=-1)
+        indices = posterior_indices(segmentation)
         cropped = mx.stack([crop_for_qc(item, self.qc_shape) for item in indices])
         return self.qc_labels[cropped]
 
     def parcellation_input(self, image: NativeArray, cortex_prediction: NativeArray) -> NativeArray:
         """Build the 3-channel parcellation input volume from binary cortex conditioning."""
-        cortex = self.cortex_labels[mx.argmax(cortex_prediction, axis=-1)]
+        cortex = self.cortex_labels[posterior_indices(cortex_prediction)]
         return mx.concatenate(
             [
                 image,

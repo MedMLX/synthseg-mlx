@@ -170,3 +170,47 @@ def test_qc_crop_matches_tensorflow(
     )
     np.testing.assert_array_equal(actual, fixture["expected"][index])
     assert actual.dtype == np.int32
+
+
+def test_topology_tie_across_channels_before_cropping() -> None:
+    """The first tied component wins on the padded grid, across the 32nd class."""
+    seg = np.zeros((1, 5, 5, 9, 36), dtype=np.float32)
+    seg[..., 0] = 1
+    line = seg[0, 2, 2]
+    line[:, 0] = 0.25
+    line[np.arange(9), [32, 35, 32, 33, 33, 34, 32, 32, 32]] = 0.75
+    labels = np.arange(36, dtype=np.int32)
+    topology = labels.copy()
+    topology[35] = 32
+    # Channels 32 and 35 form a three-voxel component, tied with the last three.
+    # Cropping away the first two voxels must not change the winning component.
+    mask, post, _ = postprocess_mlx(
+        mx.array(seg), None, (5, 5, 7), np.array([0, 0, 2, 5, 5, 9]), None,
+        labels, np.array([], dtype=np.int32), np.eye(4), np.ones(3),
+        fast=False, topology_classes=topology, v1=False,
+    )
+    np.testing.assert_array_equal(mask[2, 2], [32, 33, 33, 34, 0, 0, 0])
+    assert post is not None
+    np.testing.assert_array_equal(post[2, 2, :, 0], [0.25] * 4 + [1] * 3)
+
+
+def test_parcellation_preserves_partial_planes_and_volumes() -> None:
+    """A noncontiguous crop can split a plane between parcellation batches."""
+    seg = np.zeros((1, 17, 257, 129, 3), dtype=np.float32)
+    seg[..., 0] = 0.25
+    seg[:, :16, ..., 1] = 0.75
+    seg[:, 16:, ..., 2] = 0.75
+    parcels = np.zeros((1, 17, 257, 129, 5), dtype=np.float32)
+    parcels[:, :15, ..., 1] = 1
+    parcels[:, 15, ..., 2] = 1
+    parcels[:, 16, ..., 3] = 1
+    mask, _, volumes = postprocess_mlx(
+        mx.array(seg), mx.array(parcels), (17, 255, 129), np.array([0, 1, 0, 17, 256, 129]),
+        None, np.array([0, 3, 42]), np.array([0, 1001, 1002, 2001, 2002]), np.eye(4), np.ones(3),
+        fast=True, topology_classes=None, v1=False, return_posteriors=False,
+    )
+    assert np.all(mask[:15] == 1001)
+    assert np.all(mask[15] == 1002)
+    assert np.all(mask[16] == 2001)
+    plane = 255 * 129 * 0.75
+    np.testing.assert_array_equal(volumes, plane * np.array([17, 16, 1, 15, 1, 1, 0]))

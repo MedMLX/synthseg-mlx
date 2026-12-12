@@ -21,9 +21,11 @@ from typing import cast
 import mlx.core as mx
 import numpy as np
 from medmlx_core.typing import MetalKernel, MlxRuntime
+from numpy.typing import NDArray
 
 from synthseg_mlx import processing
 from synthseg_mlx._lab2im import edit_volumes
+from synthseg_mlx._posterior import posterior_indices
 from synthseg_mlx._typing import (
     BoolArray,
     DoubleArray,
@@ -59,8 +61,9 @@ def _split_sum_kernel() -> MetalKernel:
         if (c >= C || block >= BLOCKS) return;
         float hi = 0.0f, mid = 0.0f, lo = 0.0f;
         ulong stop = metal::min(ulong(block + 1) * B, ulong(V));
+        #pragma clang loop unroll_count(2)
         for (ulong v = ulong(block) * B; v < stop; ++v) {
-            float value = x[v * C + c];
+            float value = x[v * (C + 1) + c + 1];
             float h = metal::rint(value * 4096.0f) * 0.000244140625f;
             float r = value - h;
             float m = metal::rint(r * 16777216.0f) * 5.9604644775390625e-8f;
@@ -74,16 +77,16 @@ def _split_sum_kernel() -> MetalKernel:
 
 
 def _block_sums(posteriors: mx.array) -> mx.array:
-    """Split block sums ``(3 * blocks, C)`` of ``(..., C)`` posteriors in [0, 1].
+    """Sum foreground posteriors in 4096-voxel blocks without copying out channel zero.
 
     Adding all rows in float64 on the host gives the per-channel totals; block
     sums from separate calls can be added the same way.
     """
-    channels = posteriors.shape[-1]
-    voxels = posteriors.size // channels
+    channels = posteriors.shape[-1] - 1
+    voxels = posteriors.size // (channels + 1)
     blocks = max(1, -(-voxels // _BLOCK))
     (sums,) = _split_sum_kernel()(
-        inputs=[mx.reshape(posteriors, (voxels, channels))],
+        inputs=[posteriors],
         output_shapes=[(blocks * 3, channels)],
         output_dtypes=[mx.float32],
         grid=(channels, blocks, 1),
@@ -97,10 +100,10 @@ def _block_sums(posteriors: mx.array) -> mx.array:
 def largest_component(mask: mx.array) -> mx.array:
     """Largest connected component of a boolean mask (6-connectivity), all False if empty.
 
-    The 3D mask (one byte per voxel) is labelled on the host with the reference
+    The 3D mask (one byte per voxel) is labeled on the host with the reference
     SciPy routine, which keeps component numbering and tie-breaking identical.
     """
-    host = cast(BoolArray, np.array(mask))
+    host = cast(BoolArray, np.asarray(mask))
     return mx.array(processing.largest_component(host).view(np.uint8)).astype(mx.bool_)
 
 
@@ -113,15 +116,88 @@ def _slabs(depth: int, rows: int) -> list[tuple[int, int]]:
     return [(z, min(z + rows, depth)) for z in range(0, depth, rows)]
 
 
-def _largest_components_batch(masks: Sequence[mx.array]) -> list[mx.array]:
-    """Compute SciPy 6-connected largest components across independent class masks in parallel."""
-    hosts = [cast(BoolArray, np.array(mask)) for mask in masks]
-    if len(hosts) <= 1:
-        results = [processing.largest_component(h) for h in hosts]
-    else:
-        with ThreadPoolExecutor(max_workers=min(len(hosts), 8)) as pool:
-            results = list(pool.map(processing.largest_component, hosts))
-    return [mx.array(res.view(np.uint8)).astype(mx.bool_) for res in results]
+@lru_cache(maxsize=1)
+def _topology_kernel() -> MetalKernel:
+    """Gather all channels of each topology class in the same bit of a 32-bit word."""
+    return cast(
+        MetalKernel,
+        mx.fast.metal_kernel(
+            name="synthseg_topology",
+            input_names=["seg", "brain", "flags"],
+            output_names=["words"],
+            source="""
+        ulong v = thread_position_in_grid.x;
+        uint bits = seg[v * C] > 0.25f ? flags[0] : 0;
+        if (brain[v]) {
+            for (uint c = 1; c < C; ++c)
+                if (seg[v * C + c] > 0.25f) bits |= flags[c];
+        }
+        words[v] = bits;
+        """,
+            compile_options={"math_mode": "safe"},
+        ),
+    )
+
+
+def _retain_components(words: NDArray[np.uint32], count: int) -> NDArray[np.uint32]:
+    """Unpack only each class's foreground box, retaining the original SciPy tie order."""
+    # Two scans of the packed grid locate every foreground box.
+    planes = np.bitwise_or.reduce(words, axis=2)
+    occupied = (
+        np.bitwise_or.reduce(planes, axis=1),
+        np.bitwise_or.reduce(planes, axis=0),
+        np.bitwise_or.reduce(words, axis=(0, 1)),
+    )
+    regions: list[tuple[np.uint32, tuple[slice, ...]]] = []
+    for k in range(count):
+        bit = np.uint32(1 << k)
+        indices = [np.flatnonzero(axis & bit) for axis in occupied]
+        if indices[0].size:
+            regions.append((bit, tuple(slice(int(i[0]), int(i[-1]) + 1) for i in indices)))
+
+    def largest(region: tuple[np.uint32, tuple[slice, ...]]) -> BoolArray:
+        bit, box = region
+        return processing.largest_component((words[box] & bit) != 0)
+
+    filtered = np.zeros_like(words)
+    if regions:
+        with ThreadPoolExecutor(max_workers=min(len(regions), 8)) as pool:
+            for (bit, box), keep in zip(regions, pool.map(largest, regions), strict=True):
+                np.bitwise_or(filtered[box], bit, out=filtered[box], where=keep)
+    return filtered
+
+
+def _topology_masks(
+    seg: mx.array, brain: mx.array, classes: IndexArray
+) -> tuple[mx.array, mx.array | None, mx.array]:
+    """Return packed cleaned masks, per-channel word indices and per-channel bits."""
+    if seg.ndim != 4 or classes.shape != (seg.shape[-1],):
+        raise ValueError("expected a 3D posterior grid and one topology class per channel")
+    _, index = np.unique(classes, return_inverse=True)
+    # The first class is exempt. Its zero flag passes the mask test everywhere.
+    position = np.maximum(index - 1, 0).astype(np.uint32)
+    word = position // 32
+    flags = np.where(index == 0, np.uint32(0), np.uint32(1) << (position % 32))
+    count = int(index.max())
+    groups = -(-count // 32)
+    cleaned: list[mx.array] = []
+    for group in range(groups):
+        active = mx.array(np.where(word == group, flags, np.uint32(0)))
+        (packed,) = _topology_kernel()(
+            inputs=[seg, brain, active],
+            template=[("C", seg.shape[-1])],
+            output_shapes=[brain.shape],
+            output_dtypes=[mx.uint32],
+            grid=(brain.size, 1, 1),
+            threadgroup=(256, 1, 1),
+            stream=mx.gpu,
+        )
+        kept = _retain_components(np.asarray(packed, dtype=np.uint32), min(32, count - 32 * group))
+        cleaned.append(mx.array(kept))
+    if not cleaned:
+        cleaned.append(mx.zeros(seg.shape[:3], dtype=mx.uint32))
+    masks = mx.stack(cleaned, axis=-1)
+    return masks, mx.array(word) if groups > 1 else None, mx.array(flags)
 
 
 @dataclass
@@ -135,6 +211,23 @@ class _SegPostprocessState:
     cropped: RealArray | None
     seg_sums: list[mx.array]
     parc_sums: list[mx.array] = field(default_factory=lambda: list[mx.array]())
+
+
+@mx.compile
+def _fast_post(post: mx.array, region: mx.array, background: mx.array) -> mx.array:
+    """Keep background everywhere and eligible foreground inside the brain."""
+    selected = mx.logical_or(background, mx.logical_and(region, post > 0.2))
+    return mx.multiply(post, selected)
+
+
+@mx.compile
+def _masked_post(
+    post: mx.array, words: mx.array, flags: mx.array, region: mx.array, background: mx.array
+) -> mx.array:
+    """Apply both masks in one pass without expanding packed words to all channels."""
+    keep = mx.equal(mx.bitwise_and(words, flags), flags)
+    active = mx.logical_and(keep, mx.logical_or(region, background))
+    return mx.multiply(post, active)
 
 
 def postprocess_segmentation(
@@ -171,32 +264,12 @@ def postprocess_segmentation(
     # keep biggest connected component
     brain = largest_component(mx.concatenate([foreground(*s) for s in _slabs(grid.shape[0], rows)]))
 
-    columns = [mx.ones(grid.shape[:3], dtype=mx.bool_)]
-    class_index = np.zeros(seg.shape[-1], dtype=np.int32)
-    if cleanup:
-        classes_of = cast(IndexArray, topology_classes)
-        classes = np.unique(classes_of)
-        class_index = np.searchsorted(classes, classes_of).astype(np.int32)
-        members = [mx.array(np.where(classes_of == k)[0]) for k in classes[1:]]
-        # Each topological class's mask reads only its own channels, so the classes
-        # are independent; channels of the first class are kept everywhere.
-        parts: list[list[mx.array]] = [[] for _ in members]
-        for z0, z1 in _slabs(grid.shape[0], rows):
-            kept = mx.concatenate(
-                [
-                    grid[z0:z1, ..., :1] > 0.25,
-                    mx.logical_and(grid[z0:z1, ..., 1:] > 0.25, brain[z0:z1, ..., None]),
-                ],
-                axis=-1,
-            )
-            for part, channels in zip(parts, members, strict=True):
-                part.append(mx.any(mx.take(kept, channels, axis=-1), axis=-1))
-            eval_(*(part[-1] for part in parts))
-        columns += _largest_components_batch([mx.concatenate(part) for part in parts])
-    masks = mx.stack(columns, axis=-1)
-    channel_class = mx.array(class_index)
+    topology = (
+        _topology_masks(grid, brain, cast(IndexArray, topology_classes)) if cleanup else None
+    )
     seg_labels = mx.array(labels_segmentation.astype(np.int32))
 
+    background = mx.equal(mx.arange(seg.shape[-1]), 0)
     labels = np.empty(size, dtype=np.int32)
     cropped = np.empty([*size, seg.shape[-1]], dtype=np.float32) if return_posteriors else None
     seg_sums: list[mx.array] = []
@@ -213,21 +286,21 @@ def postprocess_segmentation(
         )
         post = seg[window].astype(mx.float32)
         region = brain[mask_window][..., None]
-        if cleanup:
-            keep = mx.take(masks[mask_window], channel_class, axis=-1)
+        if topology is not None:
+            masks, word, flags = topology
+            bits = masks[mask_window]
+            if word is not None:
+                bits = mx.take(bits, word, axis=-1)
+            post = _masked_post(post, bits, flags, region, background)
         else:
-            keep = mx.concatenate(
-                [mx.ones((*post.shape[:3], 1), dtype=mx.bool_), post[..., 1:] > 0.2], axis=-1
-            )
-        # Labels without topology cleanup still obey the brain mask.
-        keep = mx.concatenate([keep[..., :1], mx.logical_and(keep[..., 1:], region)], axis=-1)
-        post = _normalize(mx.multiply(post, keep))
-        slab = mx.take(seg_labels, mx.argmax(post, axis=-1))
-        seg_sums.append(_block_sums(post[..., 1:]))
+            post = _fast_post(post, region, background)
+        post = _normalize(post)
+        slab = mx.take(seg_labels, posterior_indices(post))
+        seg_sums.append(_block_sums(post))
         eval_(slab, seg_sums[-1], *([post] if cropped is not None else []))
-        labels[z0:z1] = np.array(slab)
+        labels[z0:z1] = np.asarray(slab)
         if cropped is not None:
-            cropped[z0:z1] = np.array(post)
+            cropped[z0:z1] = np.asarray(post)
     return _SegPostprocessState(
         low=low, size=size, rows=rows, labels=labels, cropped=cropped, seg_sums=seg_sums
     )
@@ -251,19 +324,22 @@ def apply_parcellation_slab(
         ].astype(mx.float32)
     else:
         parcels = parc_slab.astype(mx.float32)
-    slab = mx.array(state.labels[z0:z1])
-    cortex = mx.logical_or(mx.equal(slab, 3), mx.equal(slab, 42))
-    parcels = _normalize(
-        mx.concatenate(
-            [mx.logical_not(cortex)[..., None].astype(mx.float32), parcels[..., 1:]],
-            axis=-1,
+    # Keep both 69-channel buffers in the 512 MiB prediction cache and
+    # split on whole volume blocks so all partial sums retain their order.
+    labels = state.labels[z0:z1].reshape(-1)
+    scores = mx.reshape(parcels, (-1, parcels.shape[-1]))
+    for start, stop in _slabs(labels.size, 128 * _BLOCK):
+        slab = mx.array(labels[start:stop])
+        cortex = mx.logical_or(mx.equal(slab, 3), mx.equal(slab, 42))
+        background = mx.logical_not(cortex)[..., None].astype(mx.float32)
+        post = _normalize(
+            mx.slice_update(scores[start:stop], background, mx.array([0]), axes=[1])
         )
-    )
-    updated = mx.where(cortex, mx.take(parc_labels, mx.argmax(parcels, axis=-1)), slab)
-    sums = _block_sums(parcels[..., 1:])
-    eval_(updated, sums)
-    state.labels[z0:z1] = np.array(updated)
-    state.parc_sums.append(sums)
+        updated = mx.where(cortex, mx.take(parc_labels, posterior_indices(post)), slab)
+        sums = _block_sums(post)
+        eval_(updated, sums)
+        labels[start:stop] = np.asarray(updated)
+        state.parc_sums.append(sums)
 
 
 def finalize_postprocess(
@@ -299,7 +375,7 @@ def finalize_postprocess(
     # Background-only margins contribute no foreground volume, so the cropped,
     # unaligned posteriors give the same sums.
     def total(sums: list[mx.array]) -> RealArray:
-        blocks = [cast(FloatArray, np.array(block)) for block in sums]
+        blocks = [cast(FloatArray, np.asarray(block)) for block in sums]
         return np.concatenate(blocks).astype(np.float64).sum(axis=0)
 
     volumes_parc = total(state.parc_sums) if state.parc_sums else None
