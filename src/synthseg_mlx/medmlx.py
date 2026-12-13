@@ -58,6 +58,10 @@ MODEL = {
     "id": "synthseg",
     "label": "SynthSeg 2.0",
     "task": "segmentation",
+    "input_requirements": [
+        {"images": {"image_path": {"modality": "MRI"}}, "arguments": {"ct": False}},
+        {"images": {"image_path": {"modality": "CT", "units": "HU"}}, "arguments": {"ct": True}},
+    ],
     "run": "synthseg_mlx.medmlx:run",
     # Measured MLX peak for an uncropped 192x256x256 T1 MRI with parcellation, the
     # default `run` path; larger inputs need more and `crop` lowers it.
