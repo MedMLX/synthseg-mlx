@@ -2,19 +2,21 @@
 
 # SynthSeg
 
-Segment brain MRI or CT with SynthSeg in native MLX. Includes cortical parcellation, structure volumes and QC scores.
+Segment brain MRI or CT scans and measure regional volumes.
 
-[![PyPI](https://img.shields.io/pypi/v/synthseg-mlx?color=555555)](https://pypi.org/project/synthseg-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/synthseg-mlx?color=555555)](https://pypi.org/project/synthseg-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/synthseg-mlx)](https://pypi.org/project/synthseg-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/synthseg-mlx)](https://pypi.org/project/synthseg-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/synthseg-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/synthseg-mlx/blob/v0.5.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/synthseg-mlx/blob/v0.5.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/synthseg-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/synthseg-mlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
+
+<a href="https://medmlx.org/models/synthseg-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/synthseg-mlx/main/docs/example.png" alt="SynthSeg cortical parcellation in axial and coronal brain MRI" width="100%"></a>
+
+<sub>SynthSeg output on a synthetic T1-weighted brain image generated with NVIDIA NV-Generate-MR-Brain (seed 0). The generator's model weights retain their publisher terms.</sub>
 
 [Model guide](https://medmlx.org/models/synthseg-mlx/) · [Weights](https://huggingface.co/MedMLX/synthseg-mlx) · [Original model](https://github.com/BBillot/SynthSeg)
-
-<img src="https://raw.githubusercontent.com/MedMLX/synthseg-mlx/main/docs/example.png" alt="SynthSeg cortical parcellation in axial and coronal brain MRI" width="100%">
 
 </div>
 
@@ -67,22 +69,11 @@ Inputs are resampled to 1 mm if any voxel size differs from 1 mm by more than
 | `parc` | `True` by default; `False` keeps plain cortex labels 3 and 42 in the mask and volumes |
 | `save_posteriors` | `False` by default; `True` also writes `posteriors.nii.gz`, as upstream `--post` |
 | `overwrite` | `False` by default; existing outputs are replaced only when `True` |
-| `precision` | `"source-fp32"` (default) keeps each variant's arithmetic; `"compensated-fp32"` uses compensated Metal operators for the standard model and smooths each prediction before averaging |
+| `precision` | `"source-fp32"` (default) keeps each variant's arithmetic; `"fast-fp16"` runs 3×3×3 convolutions in float16 and keeps softmax, QC and posteriors in float32; `"compensated-fp32"` uses compensated Metal operators for the standard model and smooths each prediction before averaging |
 
 Upstream turns parcellation off by default; this runner turns it on. `parc=False`
 skips loading and running the parcellation network. QC scores the same segmentation
 output with or without `parc`, unlike upstream's QC without `--parc`.
-
-Images must be:
-
-- finite, non-constant and 3D, with at least three voxels per axis;
-- in millimeter, meter, micron or unspecified spatial units (meters and microns are
-  converted to millimeters; unspecified is taken as millimeters), with header voxel
-  sizes that match the affine;
-- on orthogonal axes (rotation is fine).
-
-A last axis of three voxels is rejected; four to ten voxels gives a warning, and padding
-can fail if that axis stays ten voxels or fewer after preprocessing.
 
 | Output | File | Content |
 | --- | --- | --- |
@@ -99,6 +90,19 @@ can fail if that axis stays ten voxels or fewer after preprocessing.
 | `InvalidInputError` | Images, options or existing outputs are invalid |
 | `AssetNotReadyError` | Checkpoints are missing or incompatible |
 | `ModelExecutionError` | The written files fail the output checks |
+
+### Limits
+
+Images must be:
+
+- finite, non-constant and 3D, with at least three voxels per axis;
+- in millimeter, meter, micron or unspecified spatial units (meters and microns are
+  converted to millimeters; unspecified is taken as millimeters), with header voxel
+  sizes that match the affine;
+- on orthogonal axes (rotation is fine).
+
+A last axis of three voxels is rejected; four to ten voxels gives a warning, and padding
+can fail if that axis stays ten voxels or fewer after preprocessing.
 
 ### Local weights
 

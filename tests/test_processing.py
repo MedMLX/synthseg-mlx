@@ -1,10 +1,13 @@
 """Array processing against pinned upstream recordings made on macOS arm64."""
 
+from pathlib import Path
 from typing import cast
 
 import mlx.core as mx
+import nibabel as nib_runtime
 import numpy as np
 import pytest
+from medmlx_core.volumes import read_volume
 from recording_types import Recording
 from variant_fixtures import assert_reporting_units
 
@@ -14,10 +17,13 @@ from synthseg_mlx._typing import (
     IndexArray,
     LabelArray,
     NameArray,
+    NiftiApi,
     RealArray,
 )
 from synthseg_mlx.label_data import LABEL_FILES
 from synthseg_mlx.mlx_postprocess import postprocess_mlx
+
+nib = cast(NiftiApi, nib_runtime)
 
 type Postprocessed = tuple[LabelArray, RealArray | None, RealArray]
 
@@ -170,6 +176,25 @@ def test_qc_crop_matches_tensorflow(
     )
     np.testing.assert_array_equal(actual, fixture["expected"][index])
     assert actual.dtype == np.int32
+
+
+def test_resampled_input_keeps_resampled_values_for_integer_source(tmp_path: Path) -> None:
+    """The resampled image is stored as float32, not rounded into the source's uint8 type."""
+    from synthseg_mlx._lab2im.edit_volumes import resample_volume
+    from synthseg_mlx.medmlx import prepare_image
+
+    values = np.random.default_rng(0).integers(0, 200, size=(20, 22, 24))
+    affine = np.diag([0.9, 0.9, 3.0, 1.0])
+    source_path = tmp_path / "source.nii.gz"
+    nib.save(nib.Nifti1Image(values.astype(np.uint8), affine), str(source_path))
+    resampled_path = tmp_path / "resampled.nii.gz"
+    source = read_volume(source_path, dtype=None)
+    prepared = prepare_image(source, resampled_path, ct=False)
+    assert prepared.resampled
+    written = nib.load(str(resampled_path))
+    assert written.get_data_dtype() == np.dtype(np.float32)
+    expected, _ = resample_volume(values.astype(np.float64), source.affine.copy(), np.ones(3))
+    np.testing.assert_allclose(np.asarray(written.dataobj), expected, rtol=1e-6, atol=0)
 
 
 def test_topology_tie_across_channels_before_cropping() -> None:

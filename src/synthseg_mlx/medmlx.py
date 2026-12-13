@@ -67,6 +67,10 @@ MODEL = {
         "regional volumes and QC scores."
     ),
     "labels": {str(value): name for value, name in label_names().items()},
+    "example_arguments": {
+        "image_path": "brain_t1.nii.gz",
+        "output_dir": "synthseg_out",
+    },
 }
 
 # Source revision recorded for the standard variant (the code extracted into this
@@ -526,7 +530,7 @@ def _execute(
     labels = select_labels(variant, parc=parc)
     mlxc.reset_peak_memory()
     prepared_started = time.perf_counter()
-    prepared = _prepare_image(source, paths["resampled_input"], ct=ct, crop=crop)
+    prepared = prepare_image(source, paths["resampled_input"], ct=ct, crop=crop)
     preprocessing_seconds = time.perf_counter() - prepared_started
     loaded_started = time.perf_counter()
     model = _load_model(
@@ -664,7 +668,7 @@ def _execute(
     return runtime, details
 
 
-def _prepare_image(
+def prepare_image(
     source: Volume[StoredScalar],
     resampled_path: Path,
     *,
@@ -693,7 +697,9 @@ def _prepare_image(
         """Write the prepared image and affine when resampling occurred."""
         nonlocal resampled
         resampled = True
-        utils.save_volume(resampled_data, resampled_affine, header, str(resampled_path))
+        utils.save_volume(
+            resampled_data, resampled_affine, header, str(resampled_path), dtype="float32"
+        )
 
     # Upstream's CLI sets min_pad to the crop size when --crop is given, and to
     # 128 otherwise (SynthSeg_predict.py / predict_synthseg.py).
