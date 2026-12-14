@@ -435,9 +435,35 @@ for (uint e = tid; e < Q * (CB / 8); e += TG) {
 """,
 )
 
+
+# A QC class map often yields large constant regions. Compare both packed
+# planes bitwise over eight adjacent outputs plus the two-voxel halo.
+_nax5_constant_rows = mx.fast.metal_kernel(
+    name="synthseg_nax5_constant_rows",
+    input_names=["packed", "dims"],
+    output_names=["marks"],
+    source="""
+const uint lane = thread_index_in_simdgroup;
+const uint group = thread_position_in_grid.x / 32, b = threadgroup_position_in_grid.z;
+const uint rows = dims[0], q = dims[1], center = dims[2];
+const uint across = (q - 4) / 8;
+if (group >= (rows / q) * across) return;
+constexpr uint stride = 2 * C / 8;
+const device uint4* src = reinterpret_cast<const device uint4*>(packed) + ulong(b) * rows * stride;
+const device uint4* p = src + (group / across * q + group % across * 8) * stride;
+const device uint4* ref = src + center * stride;
+bool same = true;
+for (uint i = lane; i < 12 * stride; i += 32) {
+    same = same && all(p[i] == ref[i % stride]);
+}
+bool hit = simd_all(same);
+if (!lane) marks[(b * (rows / q)) * across + group] = hit;
+""",
+)
+
 _nax5_conv_kernel = mx.fast.metal_kernel(
     name="synthseg_nax5_conv",
-    input_names=["x", "w", "bias", "dims"],
+    input_names=["x", "w", "bias", "dims", "marks", "reference"],
     output_names=["out"],
     source="""
 const uint D = dims[0], H = dims[1], W = dims[2], P = dims[3], Q = dims[4], ROWS = dims[5];
@@ -454,9 +480,39 @@ const uint S = D * H * W;
 constexpr uint XC = 2 * C;
 constexpr ulong WLO = ulong(125 * C) * O;
 const device half* xb = x + ulong(b) * ROWS * XC;
+uint step = 8;
+uint first = row0;
+if (REUSE) {
+    // The final threadgroup can contain whole tiles beyond the slab.
+    if (row0 >= S) return;
+    // Four rows of eight voxels share a 5 by 8 by 12 input box.
+    const uint across = W / 8;
+    const uint stripe = row0 / 32 % across;
+    const uint line = (row0 / 32 / across) * 4;
+    const uint top = (b * (D + 4) + line / H) * (H + 4) + line % H;
+    // The 32 lanes check 40 strips, including padding in the packed slab.
+    const uint i = lane + 8;
+    bool same = marks[(top + (i / 8) * (H + 4) + i % 8) * across + stripe];
+    if (lane < 8) same = same && marks[(top + lane) * across + stripe];
+    step = W;
+    first = line * W + stripe * 8;
+    if (simd_all(same)) {
+        for (short j = 0; j < TN; j += 16) {
+            if (col0 + j + fn >= OUT) continue;
+            for (short k = 0; k < 4; ++k) {
+                float value = reference[b * OUT + col0 + j + fn + k];
+                for (short r = 0; r < 4; ++r) {
+                    ulong pos = ulong(b) * S + first + fm + r * step;
+                    out[pos * OUT + col0 + j + fn + k] = value;
+                }
+            }
+        }
+        return;
+    }
+}
 const device half* a[4];
 for (short i = 0; i < 4; i++) {
-  const uint v = min(row0 + fm + i * 8, S - 1);
+  const uint v = min(first + fm + i * step, S - 1);
   const uint row = (v / (H * W)) * P + ((v / W) % H) * Q + (v % W);
   a[i] = xb + ulong(row) * XC + fn;
 }
@@ -494,7 +550,7 @@ for (uint tap = 0; tap < 125; tap++) {
   }
 }
 for (short i = 0; i < 4; i++) {
-  const uint v = row0 + fm + i * 8;
+  const uint v = first + fm + i * step;
   if (v >= S) continue;
   const thread facc& lo = i < 2 ? c00 : c10;
   const thread facc& hi = i < 2 ? c01 : c11;
@@ -569,6 +625,33 @@ class NaxConv5x5x5(nn.Conv3d):
             max(1, (256 * 1024 * 1024) // ((height + 4) * q * c_pad * 4 * max(1, batch)) - 4),
         )
 
+        def convolve(
+            source: NativeArray,
+            dimensions: list[int],
+            groups: int,
+            *,
+            mask: NativeArray | None = None,
+            reference: NativeArray | None = None,
+        ) -> NativeArray:
+            """Use the same tap order for a single reference voxel and the full slab."""
+            shape = (batch, *dimensions[:3], out_channels)
+            tiles = -(-math.prod(dimensions[:3]) // (groups * 32))
+            return _nax5_conv_kernel(
+                inputs=[
+                    source, packed, self.bias, mx.array(dimensions, dtype=mx.uint32),
+                    self.bias if mask is None else mask,
+                    self.bias if reference is None else reference,
+                ],
+                template=[
+                    ("C", c_pad), ("O", o_pad), ("OUT", out_channels),
+                    ("WM", groups), ("WN", 1), ("TN", tn), ("REUSE", mask is not None),
+                ],
+                grid=(32 * groups * o_pad // tn, tiles, batch),
+                threadgroup=(32 * groups, 1, 1),
+                output_shapes=[shape],
+                output_dtypes=[mx.float32],
+            )[0]
+
         def run_part(d0: int, dd: int) -> NativeArray:
             rows = (dd + 4) * p
             flat = _nax5_pack_kernel(
@@ -579,27 +662,31 @@ class NaxConv5x5x5(nn.Conv3d):
                 output_shapes=[(batch, rows, c_pad * 2)],
                 output_dtypes=[mx.float16],
             )[0]
-            tiles = -(-(dd * height * width) // (wm * 32))
-            return _nax5_conv_kernel(
-                inputs=[
-                    flat,
-                    packed,
-                    self.bias,
-                    mx.array([dd, height, width, p, q, rows], dtype=mx.uint32),
-                ],
-                template=[
-                    ("C", c_pad),
-                    ("O", o_pad),
-                    ("OUT", out_channels),
-                    ("WM", wm),
-                    ("WN", 1),
-                    ("TN", tn),
-                ],
-                grid=(32 * wm * o_pad // tn, tiles, batch),
-                threadgroup=(32 * wm, 1, 1),
-                output_shapes=[(batch, dd, height, width, out_channels)],
-                output_dtypes=[mx.float32],
+            dimensions = [dd, height, width, p, q, rows]
+            # Only the two wide QC grids have enough uniform patches to
+            # amortize the comparison. Each tile spans four rows of eight.
+            if not (
+                in_channels == 24 and out_channels in (24, 48)
+                and min(height, width) >= 32 and width % 8 == 0 and height % 4 == 0
+            ):
+                return convolve(flat, dimensions, wm)
+
+            # Sample one interior feature vector per image near the edge of
+            # the QC crop. Its location affects hit rate only. A single bit
+            # differing anywhere in the receptive field forces the full MMA.
+            center = (dd // 2 + 2) * p + (8 + 2) * q + (8 + 2)
+            count = (rows // q) * (width // 8)
+            mask = _nax5_constant_rows(
+                inputs=[flat, mx.array([rows, q, center], dtype=mx.uint32)],
+                template=[("C", c_pad)],
+                grid=(((count + 3) // 4) * 128, 1, batch),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(batch, count)],
+                output_dtypes=[mx.uint32],
             )[0]
+            constant = mx.broadcast_to(flat[:, center : center + 1], (batch, 125, 2 * c_pad))
+            reference = convolve(constant, [1, 1, 1, 25, 5, 125], 1)
+            return convolve(flat, dimensions, wm, mask=mask, reference=reference)
 
         if depth <= slab:
             return run_part(0, depth)

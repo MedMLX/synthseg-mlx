@@ -505,6 +505,28 @@ def test_parcellation_input_uses_first_winning_channel() -> None:
     np.testing.assert_array_equal(cortex, [1, 1, 0, 0, 0, 1])
 
 
+@pytest.mark.parametrize("outputs", [24, 48])
+def test_qc_convolution_preserves_uniform_regions_and_their_boundaries(outputs: int) -> None:
+    """Explicit zero padding leaves every output bit on the original grid unchanged."""
+    mx.random.seed(197)
+    layer = NaxConv5x5x5(24, outputs, 5)
+    layer.eval()
+    # The last threadgroup has unused SIMD groups beyond this slab.
+    values = np.empty((2, 33, 36, 40, 24), dtype=np.float32)
+    values[0] = 0.75
+    values[1] = -0.125
+    # Change one low-plane component at the far edge of an input halo.
+    values[0, 18, 13, 17, -1] += 0.0001
+    values[1, 14, 6, 6, 0] = 0.0
+    padded = np.pad(values, [(0, 0), (0, 0), (0, 0), (0, 1), (0, 0)])
+    actual = layer(mx.array(values))
+    expected = layer(mx.array(padded))[:, :, :, :-1]
+    mlxc.eval(actual, expected)
+    np.testing.assert_array_equal(
+        np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32)
+    )
+
+
 def test_full_width_qc_convolution_preserves_native_scores() -> None:
     """The 5³ quality-control convolution preserves every score bit."""
     mx.random.seed(39)
