@@ -440,11 +440,3 @@ def postprocess_mlx(
         im_res=im_res,
         v1=v1,
     )
-
-
-_DEFAULT_POSTPROCESS_MLX = postprocess_mlx
-
-
-def is_default_postprocess() -> bool:
-    """Return whether ``postprocess_mlx`` has not been monkeypatched."""
-    return postprocess_mlx is _DEFAULT_POSTPROCESS_MLX

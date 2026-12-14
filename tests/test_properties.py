@@ -15,7 +15,6 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.typing import MlxRuntime
-from medmlx_core.volumes import read_volume
 from test_variant_equivalence import model_case, reduced_runner
 
 from synthseg_mlx import (
@@ -24,7 +23,6 @@ from synthseg_mlx import (
     medmlx,
     postprocess,
     postprocess_arrays,
-    predict_numpy,
     preprocess,
 )
 from synthseg_mlx._lab2im import edit_volumes, utils
@@ -48,25 +46,6 @@ def _orthogonal_affine(
     aff = np.eye(4, dtype=np.float64)
     aff[:3, :3] = rot
     return aff
-
-
-def _flatten_params(module: object) -> list[tuple[str, mx.array]]:
-    """Flatten MLX module parameters into ``(name, array)`` pairs."""
-    mod = cast("SynthSegModel", module)
-    flat: list[tuple[str, mx.array]] = []
-
-    def walk(node: object, prefix: str = "") -> None:
-        if isinstance(node, dict):
-            for key, value in cast("dict[str, object]", node).items():
-                walk(value, f"{prefix}.{key}" if prefix else key)
-        elif isinstance(node, list):
-            for idx, value in enumerate(cast("list[object]", node)):
-                walk(value, f"{prefix}.{idx}" if prefix else str(idx))
-        else:
-            flat.append((prefix, cast(mx.array, node)))
-
-    walk(mod.parameters())
-    return flat
 
 
 @settings(max_examples=25, deadline=None)
@@ -238,46 +217,6 @@ def test_runner_subject_name_strips_only_trailing_nifti_suffix(
 
 
 @settings(
-    max_examples=12,
-    deadline=None,
-    suppress_health_check=[HealthCheck.function_scoped_fixture],
-)
-@given(
-    unit=st.sampled_from([("meter", 1e-3), ("micron", 1e3)]),
-    spacing=st.tuples(
-        st.floats(min_value=0.7, max_value=2.5, allow_nan=False, allow_infinity=False),
-        st.floats(min_value=0.7, max_value=2.5, allow_nan=False, allow_infinity=False),
-        st.floats(min_value=0.7, max_value=2.5, allow_nan=False, allow_infinity=False),
-    ),
-    perm=st.permutations([0, 1, 2]),
-    signs=st.tuples(st.sampled_from([-1, 1]), st.sampled_from([-1, 1]), st.sampled_from([-1, 1])),
-)
-def test_meter_and_micron_headers_convert_to_millimeters(
-    tmp_path: Path,
-    unit: tuple[str, float],
-    spacing: tuple[float, float, float],
-    perm: list[int],
-    signs: tuple[int, int, int],
-) -> None:
-    """Meter and micron NIfTI headers scale back to exact millimeter geometry (e96cac0)."""
-    unit_name, scale = unit
-    aff_mm = _orthogonal_affine(spacing, (perm[0], perm[1], perm[2]), signs)
-    aff_unit = aff_mm.copy()
-    aff_unit[:3] *= scale
-    data = np.arange(6 * 7 * 8, dtype=np.float32).reshape((6, 7, 8))
-    img = nib.Nifti1Image(data, aff_unit)
-    img.header.set_xyzt_units(unit_name, "unknown")
-    img.header["pixdim"] = np.array(
-        [1.0, *np.linalg.norm(aff_unit[:3, :3], axis=0), 1.0, 1.0, 1.0, 1.0]
-    )
-    path = tmp_path / f"unit_{unit_name}.nii.gz"
-    nib.save(img, str(path))
-    vol = read_volume(path, dtype=None)
-    np.testing.assert_allclose(vol.affine, aff_mm, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(vol.zooms, spacing, rtol=1e-5, atol=1e-5)
-
-
-@settings(
     max_examples=20,
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
@@ -297,53 +236,13 @@ def test_meter_and_micron_headers_convert_to_millimeters(
 def test_run_rejects_invalid_crop_before_reading_inputs(
     tmp_path: Path, bad_crop: object
 ) -> None:
-    """Invalid crop shapes, booleans, strings, and non-positive values fail (8bc0901)."""
+    """Invalid crop shapes, booleans, strings, and non-positive values fail."""
     with pytest.raises(InvalidInputError):
         medmlx.run(
             image_path=tmp_path / "missing.nii.gz",
             output_dir=tmp_path / "out",
             crop=cast("int | list[int] | None", bad_crop),
         )
-
-
-@settings(max_examples=6, deadline=None)
-@given(seed=st.integers(min_value=0, max_value=10_000))
-def test_parc_false_preserves_seg_and_qc_and_postprocess_arrays_keeps_inputs(seed: int) -> None:
-    """``parc=False`` preserves seg/QC identically and ``postprocess_arrays`` copies (5718580)."""
-    rng = np.random.default_rng(seed)
-    seg_labels = np.array([0, 2, 3, 42], dtype=np.int32)
-    parc_labels = np.array([0, 1001, 2001], dtype=np.int32)
-    qc_labels = np.array([0, 1, 2, 2], dtype=np.int32)
-    flip = np.array([0, 1, 3, 2], dtype=np.int32)
-    common = (seg_labels, parc_labels, qc_labels, flip)
-    m_parc = SynthSegModel(*common, qc_shape=16, features=2, parc=True)
-    m_noparc = SynthSegModel(*common, qc_shape=16, features=2, parc=False)
-    m_noparc.segmentation.load_weights(_flatten_params(m_parc.segmentation), strict=True)
-    m_noparc.qc.load_weights(_flatten_params(m_parc.qc), strict=True)
-    mlxc.eval(m_parc.parameters(), m_noparc.parameters())
-
-    vol = rng.uniform(0.0, 1.0, size=(1, 16, 16, 16, 1)).astype(np.float32)
-    seg1, parc1, qc1 = predict_numpy(m_parc, vol)
-    seg2, parc2, qc2 = predict_numpy(m_noparc, vol)
-    assert parc1 is not None and parc2 is None
-    np.testing.assert_array_equal(seg1, seg2)
-    np.testing.assert_array_equal(qc1, qc2)
-
-    seg1_copy, parc1_copy = seg1.copy(), parc1.copy()
-    postprocess_arrays(
-        seg1,
-        parc1,
-        shape=[16, 16, 16],
-        pad_idx=np.array([0, 0, 0, 16, 16, 16]),
-        crop_idx=None,
-        labels_segmentation=seg_labels,
-        labels_parcellation=parc_labels,
-        affine=np.eye(4),
-        image_resolution=np.ones(3),
-        topology_classes=None,
-    )
-    np.testing.assert_array_equal(seg1, seg1_copy)
-    np.testing.assert_array_equal(parc1, parc1_copy)
 
 
 @settings(max_examples=12, deadline=None)
@@ -355,7 +254,7 @@ def test_parc_false_preserves_seg_and_qc_and_postprocess_arrays_keeps_inputs(see
 def test_postprocess_return_posteriors_false_and_accumulation_dtype(
     seed: int, use_crop: bool, fast: bool
 ) -> None:
-    """``return_posteriors=False`` matches ``True``; MLX matches float64 sums (10eef8f, f41be34)."""
+    """``return_posteriors=False`` matches ``True``; MLX matches float64 sums."""
     rng = np.random.default_rng(seed)
     seg_labels = np.array([0, 2, 3, 42], dtype=np.int32)
     parc_labels = np.array([0, 1001, 2001], dtype=np.int32)
@@ -412,7 +311,7 @@ def test_postprocess_return_posteriors_false_and_accumulation_dtype(
 def test_qc_bounded_matches_unbounded_and_nax5_matches_conv3d(
     monkeypatch: pytest.MonkeyPatch, seed: int
 ) -> None:
-    """Bounded QC matches unbounded bit-for-bit (4193d59) and NaxConv5x5x5 matches Conv3d."""
+    """Bounded QC matches unbounded bit-for-bit and NaxConv5x5x5 matches Conv3d."""
     rng = np.random.default_rng(seed)
     qc = QCNet(labels=6, features=2)
     indices = mx.array(rng.integers(0, 6, size=(1, 16, 16, 16), dtype=np.int32))

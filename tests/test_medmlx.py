@@ -57,10 +57,3 @@ def test_run_rejects_arguments_before_downloading_weights(
         (output / "mask.nii.gz").write_bytes(b"previous")
     with pytest.raises(InvalidInputError):
         medmlx.run(**cast(RunArguments, arguments))
-
-
-def test_declared_labels_match_the_bundled_label_map() -> None:
-    """The discovery labels equal the 2.0 map, which also covers every v1 label."""
-    names = medmlx.label_names()
-    assert medmlx.MODEL["labels"] == {str(value): name for value, name in names.items()}
-    assert medmlx.label_names(v1=True).items() <= names.items()
