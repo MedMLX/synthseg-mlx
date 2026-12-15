@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from synthseg_mlx.mlx_model import SynthSegModel
 
 import numpy as np
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.outputs import Artifact, OutputLabel, artifact
@@ -53,7 +54,7 @@ from synthseg_mlx.variants import (
     parse_variant,
 )
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "synthseg",
     "label": "SynthSeg 2.0",
     "task": "segmentation",

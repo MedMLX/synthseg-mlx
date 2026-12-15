@@ -115,7 +115,7 @@ from synthseg_mlx import run
 
 weights = snapshot_download(
     "MedMLX/synthseg-mlx",
-    revision="b4fa99020571cd5921f2205834dd5028fa804046",
+    revision="107699f8aa8d069640bff56ff92de022636e2cb6",
     allow_patterns=["synthseg_2.0.safetensors", "synthseg_parc_2.0.safetensors",
                     "synthseg_qc_2.0.safetensors"],
 )
