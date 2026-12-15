@@ -518,7 +518,6 @@ def _execute(
         import_mlx,
         mlx_default_device_name,
     )
-    from medmlx_core.typing import MlxRuntime
 
     mlxc = import_mlx()
     from synthseg_mlx.mlx_engine import prepare_network_input
@@ -630,7 +629,7 @@ def _execute(
         "source_revision": (
             SYNTHSEG_REVISION if variant is SynthSegVariant.STANDARD else UPSTREAM_REVISION
         ),
-        "mlx_default_device": mlx_default_device_name(cast(MlxRuntime, mlxc)),
+        "mlx_default_device": mlx_default_device_name(mlxc),
         "preprocessing_seconds": round(preprocessing_seconds, 6),
         "model_load_seconds": round(model_load_seconds, 6),
         "network_seconds": round(network_seconds, 6),
