@@ -111,7 +111,7 @@ from synthseg_mlx import run
 
 weights = snapshot_download(
     "MedMLX/synthseg-mlx",
-    revision="b4fa99020571cd5921f2205834dd5028fa804046",
+    revision="107699f8aa8d069640bff56ff92de022636e2cb6",
     allow_patterns=["synthseg_2.0.safetensors", "synthseg_parc_2.0.safetensors",
                     "synthseg_qc_2.0.safetensors"],
 )
@@ -187,7 +187,7 @@ quality = qc_scores(raw_qc, **options)
 Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `synthseg` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]"
+uv tool install --python 3.13 --with "medmlx-core>=0.3.6,<0.3.7" "medmlx[segment,mcp]"
 MEDMLX="$(uv tool dir --bin --color never)/medmlx"
 mkdir -p "$HOME/medmlx-work"
 claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
