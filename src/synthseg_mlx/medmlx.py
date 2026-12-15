@@ -63,6 +63,7 @@ MODEL: ModelDeclaration = {
         {"images": {"image_path": {"modality": "CT", "units": "HU"}}, "arguments": {"ct": True}},
     ],
     "run": "synthseg_mlx.medmlx:run",
+    "cohort": "synthseg_mlx.medmlx:load_model",
     # Measured MLX peak for an uncropped 192x256x256 T1 MRI with parcellation, the
     # default `run` path; larger inputs need more and `crop` lowers it.
     "peak_memory_gb": 7.8,
@@ -243,7 +244,8 @@ def run(
     Normalization does not establish model accuracy for every contrast or acquisition.
     The image is resampled to 1 mm when a voxel size differs by more than 0.05 mm and
     reoriented to RAS for the networks; the written mask is oriented like the
-    (resampled) input. Labels follow FreeSurfer's lookup table.
+    (resampled) input. Labels follow FreeSurfer's lookup table. To segment several
+    images with one set of loaded networks, use :func:`load_model`.
 
     Args:
         image_path: One 3D brain MRI ``.nii``/``.nii.gz`` (any contrast or resolution),
@@ -311,25 +313,15 @@ def run(
     """
 
     started = time.perf_counter()
-    variant = parse_variant(robust=robust, fast=fast, v1=v1)
-    if precision not in {"source-fp32", "compensated-fp32", "fast-fp16"}:
-        raise InvalidInputError(f"Unknown SynthSeg precision {precision!r}")
-    if precision == "compensated-fp32" and variant is not SynthSegVariant.STANDARD:
-        raise InvalidInputError("Compensated SynthSeg supports the standard 2.0 graph")
-    if not isinstance(cast(object, ct), bool):
-        raise InvalidInputError("SynthSeg ct must be true or false")
-    if not isinstance(cast(object, parc), bool):
-        raise InvalidInputError("SynthSeg parc must be true or false")
-    if not isinstance(cast(object, save_posteriors), bool):
-        raise InvalidInputError("SynthSeg save_posteriors must be true or false")
-    crop = _validate_crop(crop)
-    # Absolute but unresolved, so a link keeps its .nii/.nii.gz name.
-    image = input_file("image_path", image_path).absolute()
-    if not image.name.lower().endswith((".nii", ".nii.gz")):
-        raise InvalidInputError("SynthSeg input must be a .nii or .nii.gz file")
-    paths = output_targets(output_dir, OUTPUT_FILES, overwrite=overwrite, inputs=[image])
-    output = paths["mask"].parent
-    source = _validate_image(image)
+    variant = _check_variant(robust=robust, fast=fast, v1=v1, parc=parc, precision=precision)
+    image, paths, source, crop = _case_inputs(
+        image_path,
+        output_dir,
+        ct=ct,
+        crop=crop,
+        save_posteriors=save_posteriors,
+        overwrite=overwrite,
+    )
     # Every argument is checked; verify MLX before any weights download.
     if weights_path is None:
         from medmlx_core.runtime import import_mlx
@@ -337,6 +329,199 @@ def run(
         import_mlx()
     models_dir = model_folder("synthseg", weights_path)
     _require_weight_files(models_dir, variant, parc=parc)
+    return _segment(
+        image,
+        source,
+        paths,
+        models_dir,
+        lambda labels: _load_model(models_dir, labels, variant, parc=parc, precision=precision),
+        ct=ct,
+        variant=variant,
+        crop=crop,
+        parc=parc,
+        save_posteriors=save_posteriors,
+        precision=precision,
+        started=started,
+    )
+
+
+class LoadedSynthSeg:
+    """SynthSeg networks loaded once for several images; see :func:`load_model`."""
+
+    def __init__(
+        self,
+        *,
+        weights_path: str | os.PathLike[str] | None,
+        robust: bool,
+        fast: bool,
+        v1: bool,
+        parc: bool,
+        precision: Precision,
+    ) -> None:
+        self._variant = _check_variant(
+            robust=robust, fast=fast, v1=v1, parc=parc, precision=precision
+        )
+        from medmlx_core.runtime import import_mlx
+
+        self._mx = import_mlx()
+        self._models_dir = model_folder("synthseg", weights_path)
+        _require_weight_files(self._models_dir, self._variant, parc=parc)
+        self._parc = parc
+        self._precision: Precision = precision
+        self._network: SynthSegModel | None = _load_model(
+            self._models_dir,
+            select_labels(self._variant, parc=parc),
+            self._variant,
+            parc=parc,
+            precision=precision,
+        )
+
+    def run(
+        self,
+        *,
+        image_path: str | os.PathLike[str],
+        output_dir: str | os.PathLike[str],
+        ct: bool = False,
+        crop: int | Sequence[int] | None = None,
+        save_posteriors: bool = False,
+        overwrite: bool = False,
+    ) -> RunResult:
+        """Segment one image with the loaded networks; arguments and outputs as in :func:`run`."""
+
+        network = self._network
+        if network is None:
+            raise RuntimeError("This SynthSeg model is closed")
+        started = time.perf_counter()
+        image, paths, source, checked_crop = _case_inputs(
+            image_path,
+            output_dir,
+            ct=ct,
+            crop=crop,
+            save_posteriors=save_posteriors,
+            overwrite=overwrite,
+        )
+        try:
+            return _segment(
+                image,
+                source,
+                paths,
+                self._models_dir,
+                lambda _labels: network,
+                ct=ct,
+                variant=self._variant,
+                crop=checked_crop,
+                parc=self._parc,
+                save_posteriors=save_posteriors,
+                precision=self._precision,
+                started=started,
+            )
+        finally:
+            # Weight copies made during the case and freed buffers left in MLX's cache
+            # would otherwise add to the next case's peak and footprint.
+            network.release_weight_caches()
+            self._mx.clear_cache()
+
+    def close(self) -> None:
+        """Release the networks; later calls to :meth:`run` fail."""
+
+        self._network = None
+        self._mx.clear_cache()
+
+    def __enter__(self) -> LoadedSynthSeg:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def load_model(
+    *,
+    weights_path: str | os.PathLike[str] | None = None,
+    robust: bool = False,
+    fast: bool = False,
+    v1: bool = False,
+    parc: bool = True,
+    precision: Precision = "source-fp32",
+) -> LoadedSynthSeg:
+    """Load the SynthSeg networks once for several images.
+
+    The variant flags, ``parc`` and ``precision`` select the networks, as in
+    :func:`run`; ``LoadedSynthSeg.run`` takes the per-image arguments and writes the
+    same files :func:`run` writes for the same image and settings.
+
+    Raises:
+        InvalidInputError: For invalid variant, parcellation or precision options.
+        AssetNotReadyError: If the weights directory or a required checkpoint is
+            missing, or a checkpoint does not match the expected network.
+    """
+
+    return LoadedSynthSeg(
+        weights_path=weights_path,
+        robust=robust,
+        fast=fast,
+        v1=v1,
+        parc=parc,
+        precision=precision,
+    )
+
+
+def _check_variant(
+    *, robust: bool, fast: bool, v1: bool, parc: bool, precision: Precision
+) -> SynthSegVariant:
+    """Return the variant the flags select once they and ``precision`` are valid."""
+
+    variant = parse_variant(robust=robust, fast=fast, v1=v1)
+    if precision not in {"source-fp32", "compensated-fp32", "fast-fp16"}:
+        raise InvalidInputError(f"Unknown SynthSeg precision {precision!r}")
+    if precision == "compensated-fp32" and variant is not SynthSegVariant.STANDARD:
+        raise InvalidInputError("Compensated SynthSeg supports the standard 2.0 graph")
+    if not isinstance(cast(object, parc), bool):
+        raise InvalidInputError("SynthSeg parc must be true or false")
+    return variant
+
+
+def _case_inputs(
+    image_path: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str],
+    *,
+    ct: bool,
+    crop: int | Sequence[int] | None,
+    save_posteriors: bool,
+    overwrite: bool,
+) -> tuple[Path, dict[str, Path], Volume[StoredScalar], int | list[int] | None]:
+    """Check one image's arguments; return its path, output targets, volume and crop."""
+
+    if not isinstance(cast(object, ct), bool):
+        raise InvalidInputError("SynthSeg ct must be true or false")
+    if not isinstance(cast(object, save_posteriors), bool):
+        raise InvalidInputError("SynthSeg save_posteriors must be true or false")
+    checked_crop = _validate_crop(crop)
+    # Absolute but unresolved, so a link keeps its .nii/.nii.gz name.
+    image = input_file("image_path", image_path).absolute()
+    if not image.name.lower().endswith((".nii", ".nii.gz")):
+        raise InvalidInputError("SynthSeg input must be a .nii or .nii.gz file")
+    paths = output_targets(output_dir, OUTPUT_FILES, overwrite=overwrite, inputs=[image])
+    return image, paths, _validate_image(image), checked_crop
+
+
+def _segment(
+    image: Path,
+    source: Volume[StoredScalar],
+    paths: dict[str, Path],
+    models_dir: Path,
+    load: Callable[[LabelSelection], SynthSegModel],
+    *,
+    ct: bool,
+    variant: SynthSegVariant,
+    crop: int | list[int] | None,
+    parc: bool,
+    save_posteriors: bool,
+    precision: Precision,
+    started: float,
+) -> RunResult:
+    """Segment one checked image, publish its files and describe the result."""
+
+    output = paths["mask"].parent
     output.mkdir(parents=True, exist_ok=True)
 
     # Stage privately because the CSV and image writers follow links when opening paths.
@@ -349,7 +534,7 @@ def run(
         runtime, details = _execute(
             image,
             source,
-            models_dir,
+            load,
             partial,
             ct=ct,
             variant=variant,
@@ -498,7 +683,7 @@ def _validate_image(image: Path) -> Volume[StoredScalar]:
 def _execute(
     image: Path,
     source: Volume[StoredScalar],
-    models_dir: Path,
+    load: Callable[[LabelSelection], SynthSegModel],
     paths: dict[str, Path],
     *,
     ct: bool,
@@ -530,9 +715,7 @@ def _execute(
     prepared = prepare_image(source, paths["resampled_input"], ct=ct, crop=crop)
     preprocessing_seconds = time.perf_counter() - prepared_started
     loaded_started = time.perf_counter()
-    model = _load_model(
-        models_dir, labels, variant, parc=parc, precision=precision
-    )
+    model = load(labels)
     model_load_seconds = time.perf_counter() - loaded_started
     _write_tables(paths, labels, variant)
     posteriors_path = paths["posteriors"] if save_posteriors else None
@@ -928,4 +1111,12 @@ def copy_nifti(source: Path, destination: Path) -> None:
         shutil.copyfileobj(source_file, output)
 
 
-__all__ = ["MODEL", "OUTPUT_FILES", "SYNTHSEG_REVISION", "label_names", "run"]
+__all__ = [
+    "MODEL",
+    "OUTPUT_FILES",
+    "SYNTHSEG_REVISION",
+    "LoadedSynthSeg",
+    "label_names",
+    "load_model",
+    "run",
+]

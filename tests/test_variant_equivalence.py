@@ -453,6 +453,28 @@ def test_ct_runner_matches_upstream(
     assert_runner_files(result, fixture, ct=True)
 
 
+
+def test_loaded_model_matches_upstream_runner_across_images(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One loaded model reproduces the recorded MRI and CT runner outputs in turn."""
+    fixture, model, weights, options = model_case(tmp_path, "fast")
+    reduced_runner(fixture, model, weights, monkeypatch)
+    mri = tmp_path / "mri.nii.gz"
+    nib.save(nib.Nifti1Image(fixture["runner_input"], fixture["runner_input_affine"]), str(mri))
+    ct = tmp_path / "ct.nii"
+    nib.save(
+        nib.Nifti1Image(fixture["ct_runner_input"], fixture["ct_runner_input_affine"]), str(ct)
+    )
+    with medmlx.load_model(weights_path=tmp_path, **options) as loaded:
+        assert_runner_files(loaded.run(image_path=mri, output_dir=tmp_path / "mri"), fixture)
+        assert_runner_files(
+            loaded.run(image_path=ct, output_dir=tmp_path / "ct", ct=True), fixture, ct=True
+        )
+    with pytest.raises(RuntimeError, match="closed"):
+        loaded.run(image_path=mri, output_dir=tmp_path / "again")
+
 def test_runner_without_parcellation_needs_only_segmentation_and_qc(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

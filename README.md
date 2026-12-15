@@ -54,6 +54,18 @@ Inputs are resampled to 1 mm if any voxel size differs from 1 mm by more than
 0.05 mm; otherwise the input grid is kept. The mask shares its grid with
 `resampled_input.nii.gz`.
 
+To segment several images with one set of loaded networks, use `load_model`. It
+takes `weights_path`, the variant flags (`robust`, `fast`, `v1`), `parc` and
+`precision`; each `model.run` call takes the other arguments of `run`:
+
+```python
+from synthseg_mlx import load_model
+
+with load_model() as model:
+    for subject in ["sub-01", "sub-02"]:
+        model.run(image_path=f"{subject}_T1w.nii.gz", output_dir=f"out/{subject}")
+```
+
 ### Inputs and outputs
 
 | Argument | Meaning |

@@ -1,5 +1,6 @@
 """Native MLX implementation of SynthSeg.
 
+``run`` segments one image; ``load_model`` keeps the networks loaded for several.
 Public names load on first access, so importing the package (or the medmlx
 declaration in ``synthseg_mlx.medmlx``) does not import MLX.
 """
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from synthseg_mlx.label_data import load_label_data as load_label_data
     from synthseg_mlx.labels import get_flip_indices as get_flip_indices
+    from synthseg_mlx.medmlx import load_model as load_model
     from synthseg_mlx.medmlx import run as run
     from synthseg_mlx.mlx_engine import postprocess_arrays as postprocess_arrays
     from synthseg_mlx.mlx_engine import predict_numpy as predict_numpy
@@ -37,6 +39,7 @@ _EXPORTS = {
     "crop_for_qc": "synthseg_mlx.mlx_model",
     "get_flip_indices": "synthseg_mlx.labels",
     "load_label_data": "synthseg_mlx.label_data",
+    "load_model": "synthseg_mlx.medmlx",
     "postprocess": "synthseg_mlx.processing",
     "postprocess_arrays": "synthseg_mlx.mlx_engine",
     "predict_numpy": "synthseg_mlx.mlx_engine",
@@ -56,6 +59,7 @@ __all__ = [
     "crop_for_qc",
     "get_flip_indices",
     "load_label_data",
+    "load_model",
     "postprocess",
     "postprocess_arrays",
     "predict_numpy",

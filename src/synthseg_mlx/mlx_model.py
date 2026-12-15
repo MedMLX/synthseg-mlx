@@ -229,6 +229,15 @@ class FastConv3d(nn.Conv3d):
         self._split_cache = (self.weight, c_skip, w_skip, w_up, zero_bias)
         return w_skip, w_up, zero_bias
 
+    def release_cache(self) -> None:
+        """Drop the cast, split and packed weight copies; the next call rebuilds them."""
+        held = [self.weight]
+        if self._split_cache is not None:
+            held += [self._split_cache[2], self._split_cache[3]]
+        self._packed_cache.drop(held)
+        self._fp16_pair = None
+        self._split_cache = None
+
     def upsample_concat_call(self, x: NativeArray, skip: NativeArray | None) -> NativeArray:
         """Apply 2x nearest upsampling, skip concatenation, and 3x3x3 conv without repeat."""
         if skip is not None and (
@@ -612,6 +621,10 @@ class NaxConv5x5x5(nn.Conv3d):
         super().__init__(inputs, outputs, kernel, padding=kernel // 2)
         self._packed: tuple[NativeArray, NativeArray, int, int] | None = None
 
+    def release_cache(self) -> None:
+        """Drop the packed weight copy; the next call rebuilds it."""
+        self._packed = None
+
     def _packed_weight(self) -> tuple[NativeArray, int, int]:
         cached = self._packed
         if cached is not None and cached[0] is self.weight:
@@ -780,6 +793,10 @@ class FastPointwiseConv3d(nn.Conv3d):
         super().__init__(inputs, outputs, kernel, padding=0)
         self._weight_cache: tuple[NativeArray, NativeArray] | None = None
 
+    def release_cache(self) -> None:
+        """Drop the transposed weight copy; the next call rebuilds it."""
+        self._weight_cache = None
+
     def _matrix(self) -> NativeArray:
         cached = self._weight_cache
         if cached is not None and cached[0] is self.weight:
@@ -835,6 +852,13 @@ class CheckpointLayers(nn.Module):
         """Add a named inference batch-normalization layer."""
         setattr(self, name, BatchNorm3d(channels, eps=1e-3, accuracy_ops=self._accuracy_ops))
         self.layer_names.append(name)
+
+    def release_cache(self) -> None:
+        """Drop weight copies the named convolutions made on first use."""
+        for name in self.layer_names:
+            layer = cast(object, getattr(self, name))
+            if isinstance(layer, FastConv3d | NaxConv5x5x5 | FastPointwiseConv3d):
+                layer.release_cache()
 
     def layer(self, name: str) -> ArrayLayer:
         """Return a previously registered named checkpoint layer."""
@@ -1487,6 +1511,11 @@ class QCNet(CheckpointLayers):
         """Run quality scoring on a channels-last one-hot class map."""
         return self._forward(x, 0)
 
+    def release_cache(self) -> None:
+        """Also drop the transposed class-convolution weights."""
+        super().release_cache()
+        self._class_weight_cache.clear()
+
     def _class_convolve(
         self, name: str, indices: NativeArray, *, relu: bool = False
     ) -> NativeArray:
@@ -1905,6 +1934,24 @@ class SynthSegModel(nn.Module):
             blurred = _with_slab(blurred, part, start, depth)
             _finish_slab(blurred)
         return cast("NativeArray", blurred)
+
+    def release_weight_caches(self) -> None:
+        """Drop weight copies that layers pack, cast or transpose on first use.
+
+        The next prediction rebuilds them. A model kept loaded across images calls
+        this after each one, so each image peaks as on a freshly loaded model.
+        """
+        segmentation = self.segmentation
+        networks: list[CheckpointLayers] = (
+            [segmentation.coarse, segmentation.denoiser, segmentation.fine]
+            if isinstance(segmentation, RobustSegmentation)
+            else [segmentation]
+        )
+        if self.parcellation is not None:
+            networks.append(self.parcellation)
+        networks.append(self.qc)
+        for network in networks:
+            network.release_cache()
 
     def qc_indices(self, segmentation: NativeArray) -> NativeArray:
         """Return cropped int32 QC label indices computed from segmentation posteriors."""
