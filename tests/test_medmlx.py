@@ -39,7 +39,10 @@ def test_run_rejects_arguments_before_downloading_weights(
     monkeypatch.setattr(managed_weights, "weights_dir", download)
     image = tmp_path / "image.nii.gz"
     default = Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"
-    source = nib.load(os.environ.get("MEDMLX_TEST_CT", str(default)))
+    source_path = Path(os.environ.get("MEDMLX_TEST_CT", str(default)))
+    if not source_path.is_file():
+        pytest.skip(f"Missing CT test fixture: {source_path}")
+    source = nib.load(str(source_path))
     data = np.asarray(source.dataobj, dtype=np.float32)[100:112, 210:223, 55:69]
     assert data.shape == (12, 13, 14)
     nib.save(nib.Nifti1Image(data, np.eye(4)), str(image))

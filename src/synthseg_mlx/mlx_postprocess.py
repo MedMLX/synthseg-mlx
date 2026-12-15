@@ -12,14 +12,14 @@ in float32, which on a 1 mm brain volume moves volumes by up to tens of 0.001 mm
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import cast
+from typing import TYPE_CHECKING, Protocol, cast
 
-import mlx.core as mx
 import numpy as np
+from medmlx_core.runtime import import_mlx
 from medmlx_core.typing import MetalKernel, MlxRuntime
 from numpy.typing import NDArray
 
@@ -36,10 +36,25 @@ from synthseg_mlx._typing import (
 )
 from synthseg_mlx.processing import report_volumes
 
+if TYPE_CHECKING:
+    import mlx.core as mx
+
+
+class _PostprocessMx(MlxRuntime, Protocol):
+    def divide(self, a: mx.array, b: mx.array) -> mx.array: ...
+    def multiply(self, a: mx.array, b: mx.array) -> mx.array: ...
+    def equal(self, a: mx.array, b: object) -> mx.array: ...
+    def logical_and(self, a: mx.array, b: mx.array) -> mx.array: ...
+
 # Blocks of 4096 voxels keep the split partial sums exact in float32 (see below).
 _BLOCK = 4096
 # About 1M voxels per slab: 33 float32 channels make one 135 MB slab copy.
 _SLAB_VOXELS = 2**20
+
+
+@lru_cache(maxsize=1)
+def _mx() -> _PostprocessMx:
+    return cast(_PostprocessMx, import_mlx())
 
 
 @lru_cache(maxsize=1)
@@ -50,13 +65,11 @@ def _split_sum_kernel() -> MetalKernel:
     # they are exact in any order (fast math cannot change them); lo carries the
     # only rounding, below 1e-7 voxel per block. The host adds the block sums in
     # float64.
-    return cast(
-        MetalKernel,
-        mx.fast.metal_kernel(
-            name="synthseg_split_sums",
-            input_names=["x"],
-            output_names=["sums"],
-            source="""
+    return _mx().fast.metal_kernel(
+        name="synthseg_split_sums",
+        input_names=["x"],
+        output_names=["sums"],
+        source="""
         uint c = thread_position_in_grid.x, block = thread_position_in_grid.y;
         if (c >= C || block >= BLOCKS) return;
         float hi = 0.0f, mid = 0.0f, lo = 0.0f;
@@ -72,7 +85,6 @@ def _split_sum_kernel() -> MetalKernel:
         ulong base = ulong(block) * 3 * C + c;
         sums[base] = hi; sums[base + C] = mid; sums[base + 2 * C] = lo;
         """,
-        ),
     )
 
 
@@ -85,14 +97,15 @@ def _block_sums(posteriors: mx.array) -> mx.array:
     channels = posteriors.shape[-1] - 1
     voxels = posteriors.size // (channels + 1)
     blocks = max(1, -(-voxels // _BLOCK))
+    mlxc = _mx()
     (sums,) = _split_sum_kernel()(
         inputs=[posteriors],
         output_shapes=[(blocks * 3, channels)],
-        output_dtypes=[mx.float32],
+        output_dtypes=[mlxc.float32],
         grid=(channels, blocks, 1),
         threadgroup=(min(channels, 32), 8, 1),
         template=[("C", channels), ("V", voxels), ("B", _BLOCK), ("BLOCKS", blocks)],
-        stream=mx.gpu,
+        stream=mlxc.gpu,
     )
     return sums
 
@@ -103,13 +116,15 @@ def largest_component(mask: mx.array) -> mx.array:
     The 3D mask (one byte per voxel) is labeled on the host with the reference
     SciPy routine, which keeps component numbering and tie-breaking identical.
     """
+    mlxc = _mx()
     host = cast(BoolArray, np.asarray(mask))
-    return mx.array(processing.largest_component(host).view(np.uint8)).astype(mx.bool_)
+    return mlxc.array(processing.largest_component(host).view(np.uint8)).astype(mlxc.bool_)
 
 
 def _normalize(posteriors: mx.array) -> mx.array:
     # 0/0 gives NaN rows, as in NumPy; argmax then returns channel 0 in both.
-    return mx.divide(posteriors, mx.sum(posteriors, axis=-1, keepdims=True))
+    mlxc = _mx()
+    return mlxc.divide(posteriors, mlxc.sum(posteriors, axis=-1, keepdims=True))
 
 
 def _slabs(depth: int, rows: int) -> list[tuple[int, int]]:
@@ -119,13 +134,11 @@ def _slabs(depth: int, rows: int) -> list[tuple[int, int]]:
 @lru_cache(maxsize=1)
 def _topology_kernel() -> MetalKernel:
     """Gather all channels of each topology class in the same bit of a 32-bit word."""
-    return cast(
-        MetalKernel,
-        mx.fast.metal_kernel(
-            name="synthseg_topology",
-            input_names=["seg", "brain", "flags"],
-            output_names=["words"],
-            source="""
+    return _mx().fast.metal_kernel(
+        name="synthseg_topology",
+        input_names=["seg", "brain", "flags"],
+        output_names=["words"],
+        source="""
         ulong v = thread_position_in_grid.x;
         uint bits = seg[v * C] > 0.25f ? flags[0] : 0;
         if (brain[v]) {
@@ -134,8 +147,7 @@ def _topology_kernel() -> MetalKernel:
         }
         words[v] = bits;
         """,
-            compile_options={"math_mode": "safe"},
-        ),
+        compile_options={"math_mode": "safe"},
     )
 
 
@@ -180,24 +192,29 @@ def _topology_masks(
     flags = np.where(index == 0, np.uint32(0), np.uint32(1) << (position % 32))
     count = int(index.max())
     groups = -(-count // 32)
+    mlxc = _mx()
     cleaned: list[mx.array] = []
     for group in range(groups):
-        active = mx.array(np.where(word == group, flags, np.uint32(0)))
+        active = mlxc.array(np.where(word == group, flags, np.uint32(0)))
         (packed,) = _topology_kernel()(
             inputs=[seg, brain, active],
             template=[("C", seg.shape[-1])],
             output_shapes=[brain.shape],
-            output_dtypes=[mx.uint32],
+            output_dtypes=[mlxc.uint32],
             grid=(brain.size, 1, 1),
             threadgroup=(256, 1, 1),
-            stream=mx.gpu,
+            stream=mlxc.gpu,
         )
         kept = _retain_components(np.asarray(packed, dtype=np.uint32), min(32, count - 32 * group))
-        cleaned.append(mx.array(kept))
+        cleaned.append(mlxc.array(kept))
     if not cleaned:
-        cleaned.append(mx.zeros(seg.shape[:3], dtype=mx.uint32))
-    masks = mx.stack(cleaned, axis=-1)
-    return masks, mx.array(word) if groups > 1 else None, mx.array(flags)
+        cleaned.append(mlxc.zeros(seg.shape[:3], dtype=mlxc.uint32))
+    masks = mlxc.stack(cleaned, axis=-1)
+    return masks, mlxc.array(word) if groups > 1 else None, mlxc.array(flags)
+
+
+def _empty_mx_arrays() -> list[mx.array]:
+    return []
 
 
 @dataclass
@@ -210,24 +227,37 @@ class _SegPostprocessState:
     labels: LabelArray
     cropped: RealArray | None
     seg_sums: list[mx.array]
-    parc_sums: list[mx.array] = field(default_factory=lambda: list[mx.array]())
+    parc_sums: list[mx.array] = field(default_factory=_empty_mx_arrays)
 
 
-@mx.compile
-def _fast_post(post: mx.array, region: mx.array, background: mx.array) -> mx.array:
-    """Keep background everywhere and eligible foreground inside the brain."""
-    selected = mx.logical_or(background, mx.logical_and(region, post > 0.2))
-    return mx.multiply(post, selected)
+@lru_cache(maxsize=1)
+def _fast_post_op() -> Callable[[mx.array, mx.array, mx.array], mx.array]:
+    mlxc = _mx()
+
+    def _fast_post(post: mx.array, region: mx.array, background: mx.array) -> mx.array:
+        """Keep background everywhere and eligible foreground inside the brain."""
+        selected = mlxc.logical_or(background, mlxc.logical_and(region, post > 0.2))
+        return mlxc.multiply(post, selected)
+
+    return cast("Callable[[mx.array, mx.array, mx.array], mx.array]", mlxc.compile(_fast_post))
 
 
-@mx.compile
-def _masked_post(
-    post: mx.array, words: mx.array, flags: mx.array, region: mx.array, background: mx.array
-) -> mx.array:
-    """Apply both masks in one pass without expanding packed words to all channels."""
-    keep = mx.equal(mx.bitwise_and(words, flags), flags)
-    active = mx.logical_and(keep, mx.logical_or(region, background))
-    return mx.multiply(post, active)
+@lru_cache(maxsize=1)
+def _masked_post_op() -> Callable[[mx.array, mx.array, mx.array, mx.array, mx.array], mx.array]:
+    mlxc = _mx()
+
+    def _masked_post(
+        post: mx.array, words: mx.array, flags: mx.array, region: mx.array, background: mx.array
+    ) -> mx.array:
+        """Apply both masks in one pass without expanding packed words to all channels."""
+        keep = mlxc.equal(mlxc.bitwise_and(words, flags), flags)
+        active = mlxc.logical_and(keep, mlxc.logical_or(region, background))
+        return mlxc.multiply(post, active)
+
+    return cast(
+        "Callable[[mx.array, mx.array, mx.array, mx.array, mx.array], mx.array]",
+        mlxc.compile(_masked_post),
+    )
 
 
 def postprocess_segmentation(
@@ -242,12 +272,13 @@ def postprocess_segmentation(
 ) -> _SegPostprocessState:
     """Run segmentation mask extraction, topology cleanup, and per-slab normalization."""
     del shape  # Reserved for caller symmetry with crop pasting in finalize_postprocess.
-    seg = mx.squeeze(post_patch_seg)
+    mlxc = _mx()
+    seg = mlxc.squeeze(post_patch_seg)
     cleanup = not fast and topology_classes is not None
     low = (int(pad_idx[0]), int(pad_idx[1]), int(pad_idx[2]))
     size = (int(pad_idx[3]) - low[0], int(pad_idx[4]) - low[1], int(pad_idx[5]) - low[2])
     rows = max(1, _SLAB_VOXELS // (seg.shape[1] * seg.shape[2]))
-    eval_ = cast(MlxRuntime, mx).eval
+    eval_ = mlxc.eval
 
     # Masks live on the padded grid with topology cleanup, as upstream labels
     # components before cropping, and on the cropped grid otherwise.
@@ -259,20 +290,24 @@ def postprocess_segmentation(
     origin = low if cleanup else (0, 0, 0)
 
     def foreground(z0: int, z1: int) -> mx.array:
-        return mx.sum(grid[z0:z1, ..., 1:].astype(mx.float32), axis=-1) > 0.25
+        return mlxc.sum(grid[z0:z1, ..., 1:].astype(mlxc.float32), axis=-1) > 0.25
 
     # keep biggest connected component
-    brain = largest_component(mx.concatenate([foreground(*s) for s in _slabs(grid.shape[0], rows)]))
+    brain = largest_component(
+        mlxc.concatenate([foreground(*s) for s in _slabs(grid.shape[0], rows)])
+    )
 
     topology = (
         _topology_masks(grid, brain, cast(IndexArray, topology_classes)) if cleanup else None
     )
-    seg_labels = mx.array(labels_segmentation.astype(np.int32))
+    seg_labels = mlxc.array(labels_segmentation.astype(np.int32))
 
-    background = mx.equal(mx.arange(seg.shape[-1]), 0)
+    background = mlxc.equal(mlxc.arange(seg.shape[-1]), 0)
     labels = np.empty(size, dtype=np.int32)
     cropped = np.empty([*size, seg.shape[-1]], dtype=np.float32) if return_posteriors else None
     seg_sums: list[mx.array] = []
+    fast_post = _fast_post_op()
+    masked_post = _masked_post_op()
     for z0, z1 in _slabs(size[0], rows):
         window = (
             slice(low[0] + z0, low[0] + z1),
@@ -284,18 +319,18 @@ def postprocess_segmentation(
             slice(origin[1], origin[1] + size[1]),
             slice(origin[2], origin[2] + size[2]),
         )
-        post = seg[window].astype(mx.float32)
+        post = seg[window].astype(mlxc.float32)
         region = brain[mask_window][..., None]
         if topology is not None:
             masks, word, flags = topology
             bits = masks[mask_window]
             if word is not None:
-                bits = mx.take(bits, word, axis=-1)
-            post = _masked_post(post, bits, flags, region, background)
+                bits = mlxc.take(bits, word, axis=-1)
+            post = masked_post(post, bits, flags, region, background)
         else:
-            post = _fast_post(post, region, background)
+            post = fast_post(post, region, background)
         post = _normalize(post)
-        slab = mx.take(seg_labels, posterior_indices(post))
+        slab = mlxc.take(seg_labels, posterior_indices(post))
         seg_sums.append(_block_sums(post))
         eval_(slab, seg_sums[-1], *([post] if cropped is not None else []))
         labels[z0:z1] = np.asarray(slab)
@@ -314,28 +349,30 @@ def apply_parcellation_slab(
     parc_labels: mx.array,
 ) -> None:
     """Apply cortical parcellation posteriors for cropped depth range ``[z0, z1)``."""
-    eval_ = cast(MlxRuntime, mx).eval
+    mlxc = _mx()
+    eval_ = mlxc.eval
     if parc_slab.ndim == 5:
         parcels = parc_slab[
             0,
             :,
             state.low[1] : state.low[1] + state.size[1],
             state.low[2] : state.low[2] + state.size[2],
-        ].astype(mx.float32)
+        ].astype(mlxc.float32)
     else:
-        parcels = parc_slab.astype(mx.float32)
+        parcels = parc_slab.astype(mlxc.float32)
     # Keep both 69-channel buffers in the 512 MiB prediction cache and
     # split on whole volume blocks so all partial sums retain their order.
     labels = state.labels[z0:z1].reshape(-1)
-    scores = mx.reshape(parcels, (-1, parcels.shape[-1]))
+    scores = mlxc.reshape(parcels, (-1, parcels.shape[-1]))
+    zero_col = mlxc.array([0])
     for start, stop in _slabs(labels.size, 128 * _BLOCK):
-        slab = mx.array(labels[start:stop])
-        cortex = mx.logical_or(mx.equal(slab, 3), mx.equal(slab, 42))
-        background = mx.logical_not(cortex)[..., None].astype(mx.float32)
+        slab = mlxc.array(labels[start:stop])
+        cortex = mlxc.logical_or(mlxc.equal(slab, 3), mlxc.equal(slab, 42))
+        background = mlxc.logical_not(cortex)[..., None].astype(mlxc.float32)
         post = _normalize(
-            mx.slice_update(scores[start:stop], background, mx.array([0]), axes=[1])
+            mlxc.slice_update(scores[start:stop], background, zero_col, axes=[1])
         )
-        updated = mx.where(cortex, mx.take(parc_labels, posterior_indices(post)), slab)
+        updated = mlxc.where(cortex, mlxc.take(parc_labels, posterior_indices(post)), slab)
         sums = _block_sums(post)
         eval_(updated, sums)
         labels[start:stop] = np.asarray(updated)
@@ -412,6 +449,7 @@ def postprocess_mlx(
     ``_SLAB_VOXELS`` voxels along the first axis, which bounds the device memory
     added to the network outputs to a few slab-sized copies.
     """
+    mlxc = _mx()
     state = postprocess_segmentation(
         post_patch_seg,
         shape=shape,
@@ -421,9 +459,9 @@ def postprocess_mlx(
         fast=fast,
         return_posteriors=return_posteriors,
     )
-    parc = None if post_patch_parc is None else mx.squeeze(post_patch_parc)
+    parc = None if post_patch_parc is None else mlxc.squeeze(post_patch_parc)
     if parc is not None:
-        parc_labels = mx.array(labels_parcellation.astype(np.int32))
+        parc_labels = mlxc.array(labels_parcellation.astype(np.int32))
         for z0, z1 in _slabs(state.size[0], state.rows):
             window = (
                 slice(state.low[0] + z0, state.low[0] + z1),

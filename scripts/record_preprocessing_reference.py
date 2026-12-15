@@ -69,8 +69,9 @@ def main() -> None:
     """Regenerate real-image preprocessing outputs using source functions."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
+    default_ct = Path.home() / ".cache" / "medmlx" / "test-data" / "hcc_063_ct.nii.gz"
     parser.add_argument(
-        "--ct", type=Path, default=Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"
+        "--ct", type=Path, default=Path(os.environ.get("MEDMLX_TEST_CT", str(default_ct)))
     )
     parser.add_argument("--output", type=Path, default=Path("work/real-reference"))
     args = parser.parse_args()

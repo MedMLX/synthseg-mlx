@@ -7,7 +7,7 @@ MLX ``Conv3d`` consumes NDHWC tensors and safetensors weights in
 from __future__ import annotations
 
 import math
-import re
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from mlx.nn.layers.base import ParameterTree
     from mlx.nn.layers.convolution import Conv3d as NativeConv3d
 
+import mlx.core as _mlxc
 import numpy as np
 from medmlx_core.errors import AssetNotReadyError, ModelExecutionError
 from medmlx_core.nax_conv import (
@@ -30,25 +31,22 @@ from medmlx_core.nax_conv import (
     nax_conv3d,
     nax_conv3d_beneficial,
 )
-from medmlx_core.runtime import import_mlx
+from medmlx_core.runtime import import_mlx, supports_pre_nax_simdgroup_conv
 from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_conv3d_eligible
-from medmlx_core.typing import ArrayLayer, MlxRuntime, NeuralRuntime
+from medmlx_core.typing import ArrayLayer, MetalKernel, MlxRuntime, NeuralRuntime
 from medmlx_core.weights import load_tensors
 
 from synthseg_mlx._posterior import posterior_indices
 from synthseg_mlx._typing import IndexArray
 from synthseg_mlx.variants import Precision, SynthSegVariant, parse_variant
 
-
-def _native_arrays() -> MlxRuntime:
-    """Admit the MLX runtime and return its core array module."""
-    import_mlx()
-    import mlx.core as mx
-
-    return cast(MlxRuntime, mx)
+mx = cast(MlxRuntime, _mlxc)
 
 
-mx = _native_arrays()
+@lru_cache(maxsize=1)
+def _require_metal() -> MlxRuntime:
+    """Admit Metal execution lazily at first model construction or weight load."""
+    return import_mlx()
 
 
 class _NeuralModules(NeuralRuntime, Protocol):
@@ -59,6 +57,18 @@ class _NeuralModules(NeuralRuntime, Protocol):
 
 
 nn = cast(_NeuralModules, import_module("mlx.nn"))
+
+
+@lru_cache(maxsize=128)
+def _u32(*values: int) -> NativeArray:
+    """Cache small uint32 kernel metadata vectors by shape tuple."""
+    return mx.array(list(values), dtype=mx.uint32)
+
+
+@lru_cache(maxsize=64)
+def _slice_pos(start: int) -> NativeArray:
+    """Cache 1-element slice_update axis offsets by depth start."""
+    return mx.array([start])
 
 
 def _evaluate(value: NativeArray) -> NativeArray:
@@ -110,19 +120,12 @@ def _with_slab(
 
     if stored is None:
         stored = mx.zeros((part.shape[0], depth, *part.shape[2:]), dtype=part.dtype)
-    return mx.slice_update(stored, part, mx.array([start]), axes=(1,))
+    return mx.slice_update(stored, part, _slice_pos(start), axes=(1,))
 
 
 def _finish_slab(*stored: NativeArray) -> None:
-    """Evaluate slab updates and wait until the GPU has completed them.
-
-    ``mx.eval`` can return while the command buffer's completion handler still
-    refers to the evaluated arrays. An update encoded in that window copies the
-    whole array; ``mx.synchronize`` closes it.
-    """
-
+    """Evaluate slab updates cleanly without stalling subsequent graph construction."""
     mx.eval(*stored)
-    mx.synchronize()
 
 
 def _parameter_shapes(tree: ParameterTree, prefix: str = "") -> dict[str, tuple[int, ...]]:
@@ -142,6 +145,7 @@ def _parameter_shapes(tree: ParameterTree, prefix: str = "") -> dict[str, tuple[
 
 def load_safetensors(module: NativeModule, path: str | Path) -> None:
     """Load native parameters and require finite float32 values and matching shapes."""
+    _require_metal()
     shapes = _parameter_shapes(module.parameters())
     try:
         weights = load_tensors(
@@ -312,12 +316,14 @@ class FastConv3d(nn.Conv3d):
         return super().__call__(values)
 
 
-_direct_conv = mx.fast.metal_kernel(
-    name="synthseg_direct_convolution",
-    input_names=["skip", "coarse", "weights", "bias"],
-    output_names=["output"],
-    header="#include <metal_simdgroup_matrix>\n",
-    source=r"""
+@lru_cache(maxsize=1)
+def _direct_conv_kernel() -> MetalKernel:
+    return mx.fast.metal_kernel(
+            name="synthseg_direct_convolution",
+            input_names=["skip", "coarse", "weights", "bias"],
+            output_names=["output"],
+            header="#include <metal_simdgroup_matrix>\n",
+            source=r"""
     const uint first = (thread_position_in_grid.x / 32) * (8 * M);
     if (first >= B * OUT_D * H * W) return;
     const uint lane = thread_index_in_simdgroup;
@@ -397,15 +403,17 @@ _direct_conv = mx.fast.metal_kernel(
         }
     }
     """,
-    compile_options={"math_mode": "safe"},
-)
+            compile_options={"math_mode": "safe"},
+        )
 
 
-_nax5_pack_kernel = mx.fast.metal_kernel(
-    name="synthseg_nax5_pack",
-    input_names=["x", "dims"],
-    output_names=["out"],
-    source="""
+@lru_cache(maxsize=1)
+def _nax5_pack_kernel() -> MetalKernel:
+    return mx.fast.metal_kernel(
+            name="synthseg_nax5_pack",
+            input_names=["x", "dims"],
+            output_names=["out"],
+            source="""
 const uint D0 = dims[0], DF = dims[1], H = dims[2], W = dims[3], Q = dims[4], ROWS = dims[5];
 const uint line = threadgroup_position_in_grid.x, c0 = threadgroup_position_in_grid.y * CB;
 const uint b = threadgroup_position_in_grid.z, tid = thread_position_in_threadgroup.x;
@@ -433,16 +441,18 @@ for (uint e = tid; e < Q * (CB / 8); e += TG) {
   *reinterpret_cast<device vec<half, 8>*>(row + C) = v_lo;
 }
 """,
-)
+    )
 
 
 # A QC class map often yields large constant regions. Compare both packed
 # planes bitwise over eight adjacent outputs plus the two-voxel halo.
-_nax5_constant_rows = mx.fast.metal_kernel(
-    name="synthseg_nax5_constant_rows",
-    input_names=["packed", "dims"],
-    output_names=["marks"],
-    source="""
+@lru_cache(maxsize=1)
+def _nax5_constant_rows() -> MetalKernel:
+    return mx.fast.metal_kernel(
+            name="synthseg_nax5_constant_rows",
+            input_names=["packed", "dims"],
+            output_names=["marks"],
+            source="""
 const uint lane = thread_index_in_simdgroup;
 const uint group = thread_position_in_grid.x / 32, b = threadgroup_position_in_grid.z;
 const uint rows = dims[0], q = dims[1], center = dims[2];
@@ -459,13 +469,21 @@ for (uint i = lane; i < 12 * stride; i += 32) {
 bool hit = simd_all(same);
 if (!lane) marks[(b * (rows / q)) * across + group] = hit;
 """,
-)
+    )
 
-_nax5_conv_kernel = mx.fast.metal_kernel(
-    name="synthseg_nax5_conv",
-    input_names=["x", "w", "bias", "dims", "marks", "reference"],
-    output_names=["out"],
-    source="""
+
+@lru_cache(maxsize=1)
+def _nax5_conv_kernel() -> MetalKernel:
+    return mx.fast.metal_kernel(
+        name="synthseg_nax5_conv",
+        input_names=["x", "w", "bias", "dims", "marks", "reference"],
+        output_names=["out"],
+        source=_NAX5_CONV_SOURCE,
+        header=NAX_MMA_HEADER,
+    )
+
+
+_NAX5_CONV_SOURCE = """
 const uint D = dims[0], H = dims[1], W = dims[2], P = dims[3], Q = dims[4], ROWS = dims[5];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
@@ -567,9 +585,7 @@ for (short i = 0; i < 4; i++) {
     }
   }
 }
-""",
-        header=NAX_MMA_HEADER,
-)
+"""
 
 
 def _pack_nax5_weight(weight: NativeArray) -> tuple[NativeArray, int, int]:
@@ -636,9 +652,9 @@ class NaxConv5x5x5(nn.Conv3d):
             """Use the same tap order for a single reference voxel and the full slab."""
             shape = (batch, *dimensions[:3], out_channels)
             tiles = -(-math.prod(dimensions[:3]) // (groups * 32))
-            return _nax5_conv_kernel(
+            return _nax5_conv_kernel()(
                 inputs=[
-                    source, packed, self.bias, mx.array(dimensions, dtype=mx.uint32),
+                    source, packed, self.bias, _u32(*dimensions),
                     self.bias if mask is None else mask,
                     self.bias if reference is None else reference,
                 ],
@@ -654,8 +670,8 @@ class NaxConv5x5x5(nn.Conv3d):
 
         def run_part(d0: int, dd: int) -> NativeArray:
             rows = (dd + 4) * p
-            flat = _nax5_pack_kernel(
-                inputs=[values, mx.array([d0, depth, height, width, q, rows], dtype=mx.uint32)],
+            flat = _nax5_pack_kernel()(
+                inputs=[values, _u32(d0, depth, height, width, q, rows)],
                 template=[("C", c_pad), ("CIN", in_channels), ("CB", chunk), ("TG", 256)],
                 grid=(256 * (dd + 4) * (height + 4), c_pad // chunk, batch),
                 threadgroup=(256, 1, 1),
@@ -676,8 +692,8 @@ class NaxConv5x5x5(nn.Conv3d):
             # differing anywhere in the receptive field forces the full MMA.
             center = (dd // 2 + 2) * p + (8 + 2) * q + (8 + 2)
             count = (rows // q) * (width // 8)
-            mask = _nax5_constant_rows(
-                inputs=[flat, mx.array([rows, q, center], dtype=mx.uint32)],
+            mask = _nax5_constant_rows()(
+                inputs=[flat, _u32(rows, q, center)],
                 template=[("C", c_pad)],
                 grid=(((count + 3) // 4) * 128, 1, batch),
                 threadgroup=(128, 1, 1),
@@ -694,30 +710,35 @@ class NaxConv5x5x5(nn.Conv3d):
         for d0 in range(0, depth, slab):
             dd = min(slab, depth - d0)
             part = run_part(d0, dd)
-            output = mx.slice_update(output, part, mx.array([d0]), axes=(1,))
+            output = mx.slice_update(output, part, _slice_pos(d0), axes=(1,))
             _finish_slab(output)
         return output
 
 
-_elu_kernel = mx.fast.metal_kernel(
-    name="synthseg_elu",
-    input_names=["x", "dims"],
-    output_names=["out"],
-    source="""
+@lru_cache(maxsize=1)
+def _elu_kernel() -> MetalKernel:
+    return mx.fast.metal_kernel(
+        name="synthseg_elu",
+        input_names=["x", "dims"],
+        output_names=["out"],
+        source="""
 uint i = thread_position_in_grid.x;
 uint N = dims[0];
 if (i >= N) return;
 float v = float(x[i]);
 out[i] = OT(v > 0.0f ? v : (metal::exp(v) - 1.0f));
 """,
-    compile_options={"math_mode": "safe"},
-)
+        compile_options={"math_mode": "safe"},
+    )
 
-_elu_bn_kernel = mx.fast.metal_kernel(
-    name="synthseg_elu_bn",
-    input_names=["x", "mean", "inv_std_w", "bias", "dims"],
-    output_names=["out"],
-    source="""
+
+@lru_cache(maxsize=1)
+def _elu_bn_kernel() -> MetalKernel:
+    return mx.fast.metal_kernel(
+        name="synthseg_elu_bn",
+        input_names=["x", "mean", "inv_std_w", "bias", "dims"],
+        output_names=["out"],
+        source="""
 uint i = thread_position_in_grid.x;
 uint N = dims[0];
 uint C = dims[1];
@@ -727,14 +748,17 @@ float v = float(x[i]);
 float e = v > 0.0f ? v : (metal::exp(v) - 1.0f);
 out[i] = OT((e - mean[c]) * inv_std_w[c] + bias[c]);
 """,
-    compile_options={"math_mode": "safe"},
-)
+        compile_options={"math_mode": "safe"},
+    )
 
-_elu_bn_split_kernel = mx.fast.metal_kernel(
-    name="synthseg_elu_bn_split",
-    input_names=["x", "mean", "inv_std_w", "bias", "dims"],
-    output_names=["skip", "out"],
-    source="""
+
+@lru_cache(maxsize=1)
+def _elu_bn_split_kernel() -> MetalKernel:
+    return mx.fast.metal_kernel(
+        name="synthseg_elu_bn_split",
+        input_names=["x", "mean", "inv_std_w", "bias", "dims"],
+        output_names=["skip", "out"],
+        source="""
 uint i = thread_position_in_grid.x;
 uint N = dims[0];
 uint C = dims[1];
@@ -745,8 +769,8 @@ float e = v > 0.0f ? v : (metal::exp(v) - 1.0f);
 skip[i] = OT(e);
 out[i] = OT((e - mean[c]) * inv_std_w[c] + bias[c]);
 """,
-    compile_options={"math_mode": "safe"},
-)
+        compile_options={"math_mode": "safe"},
+    )
 
 
 class FastPointwiseConv3d(nn.Conv3d):
@@ -847,12 +871,12 @@ class CheckpointLayers(nn.Module):
             and fine.dtype == x.dtype == layer.weight.dtype == layer.bias.dtype == mx.float32
             # M1 through M4 use full FP32. A disabled NAX path on newer GPUs
             # does not establish which precision MLX initialized.
-            and re.fullmatch(r"applegpu_g1[3-6][a-z]*", str(mx.device_info().get("architecture")))
+            and supports_pre_nax_simdgroup_conv(mx)
         ):
             start, stop, _ = keep.indices(depth)
             out_depth = stop - start
             fragments = 4 if channels == 24 and width % 32 == 0 else 2
-            return _direct_conv(
+            return _direct_conv_kernel()(
                 inputs=[fine, x, mx.transpose(layer.weight, (1, 2, 3, 4, 0)), layer.bias],
                 template=list(dict(
                     B=batch, D=depth, H=height, W=width, C=channels,
@@ -1032,8 +1056,8 @@ class UNet(CheckpointLayers):
         if self._accuracy_ops is not None:
             return self._accuracy_ops.elu(values)
         out_dtype = values.dtype
-        return _elu_kernel(
-            inputs=[values, mx.array([values.size], dtype=mx.uint32)],
+        return _elu_kernel()(
+            inputs=[values, _u32(values.size)],
             template=[("OT", out_dtype)],
             grid=(((values.size + 255) // 256) * 256, 1, 1),
             threadgroup=(256, 1, 1),
@@ -1048,8 +1072,8 @@ class UNet(CheckpointLayers):
         if self._accuracy_ops is not None:
             return norm(self._accuracy_ops.elu(values))
         out_dtype = values.dtype
-        dims = mx.array([values.size, int(values.shape[-1])], dtype=mx.uint32)
-        return _elu_bn_kernel(
+        dims = _u32(values.size, int(values.shape[-1]))
+        return _elu_bn_kernel()(
             inputs=[values, norm.running_mean, norm.inv_std_weight(), norm.bias, dims],
             template=[("OT", out_dtype)],
             grid=(((values.size + 255) // 256) * 256, 1, 1),
@@ -1066,8 +1090,8 @@ class UNet(CheckpointLayers):
             skip = self._accuracy_ops.elu(values)
             return skip, norm(skip)
         out_dtype = values.dtype
-        dims = mx.array([values.size, int(values.shape[-1])], dtype=mx.uint32)
-        skip, out = _elu_bn_split_kernel(
+        dims = _u32(values.size, int(values.shape[-1]))
+        skip, out = _elu_bn_split_kernel()(
             inputs=[values, norm.running_mean, norm.inv_std_weight(), norm.bias, dims],
             template=[("OT", out_dtype)],
             grid=(((values.size + 255) // 256) * 256, 1, 1),
@@ -1289,11 +1313,13 @@ class RobustSegmentation(nn.Module):
 
 # QC has one active input class per voxel. Reading indices once per voxel across
 # all O output channels avoids O-way redundant global loads.
-_qc_class_convolution = mx.fast.metal_kernel(
-    name="synthseg_qc_class_convolution_v2",
-    input_names=["indices", "weights", "bias"],
-    output_names=["out"],
-    source="""
+@lru_cache(maxsize=1)
+def _qc_class_convolution() -> MetalKernel:
+    return mx.fast.metal_kernel(
+        name="synthseg_qc_class_convolution_v2",
+        input_names=["indices", "weights", "bias"],
+        output_names=["out"],
+        source="""
 uint w=thread_position_in_grid.x;
 if (w>=W) return;
 uint row=thread_position_in_grid.y;
@@ -1328,16 +1354,19 @@ for (uint co=0;co<O;++co) {
     out[out_base+co]=RELU?(isnan(v)?v:max(v,0.f)):v;
 }
 """,
-    compile_options={"math_mode": "safe"},
-)
+        compile_options={"math_mode": "safe"},
+    )
+
 
 # Keep each FP32 normalization rounding step; volatile products prevent FMA
 # contraction. Evaluate all eight source pool values, including negative gamma.
-_qc_residual_pool = mx.fast.metal_kernel(
-    name="synthseg_qc_residual_norm_pool",
-    input_names=["x", "residual", "mean", "scale", "weight", "bias"],
-    output_names=["out"],
-    source="""
+@lru_cache(maxsize=1)
+def _qc_residual_pool() -> MetalKernel:
+    return mx.fast.metal_kernel(
+        name="synthseg_qc_residual_norm_pool",
+        input_names=["x", "residual", "mean", "scale", "weight", "bias"],
+        output_names=["out"],
+        source="""
 uint wc=thread_position_in_grid.x;
 if (wc>=(W/2)*C) return;
 uint row=thread_position_in_grid.y;
@@ -1365,8 +1394,8 @@ for(int kd=0;kd<2;kd++) {
 ulong output=(((ulong(batch)*(D/2)+d)*(H/2)+h)*(W/2)+w)*C+channel;
 out[output]=pooled;
 """,
-    compile_options={"math_mode": "safe"},
-)
+        compile_options={"math_mode": "safe"},
+    )
 
 
 class QCNet(CheckpointLayers):
@@ -1412,7 +1441,7 @@ class QCNet(CheckpointLayers):
         ):
             return self.pool(norm(nn.relu(x + residual)))
         batch, depth, height, width, _ = x.shape
-        return _qc_residual_pool(
+        return _qc_residual_pool()(
             inputs=[
                 x,
                 residual,
@@ -1473,7 +1502,7 @@ class QCNet(CheckpointLayers):
         else:
             weights = mx.contiguous(mx.transpose(layer.weight, (1, 2, 3, 4, 0)))
             self._class_weight_cache[name] = (layer.weight, weights)
-        return _qc_class_convolution(
+        return _qc_class_convolution()(
             inputs=[indices, weights, layer.bias],
             template=list(
                 dict(D=depth, H=height, W=width, C=channels, O=outputs, RELU=relu).items()
@@ -1589,11 +1618,13 @@ def _gaussian_weight(sigma: float, *, accurate: bool = False) -> NativeArray:
 
 # Visit the same spatial taps as conv3d, omitting its zero cross-channel weights.
 # Explicit fma preserves the float32 accumulation order without separable passes.
-_gaussian_blur = mx.fast.metal_kernel(
-    name="synthseg_channelwise_gaussian",
-    input_names=["x", "weights"],
-    output_names=["out"],
-    source="""
+@lru_cache(maxsize=1)
+def _gaussian_blur() -> MetalKernel:
+    return mx.fast.metal_kernel(
+        name="synthseg_channelwise_gaussian",
+        input_names=["x", "weights"],
+        output_names=["out"],
+        source="""
 uint wc = thread_position_in_grid.x;
 if (wc >= W * C) return;
 uint row = thread_position_in_grid.y;
@@ -1621,8 +1652,8 @@ for (int kd = 0; kd < K; ++kd) {
 }
 out[base + ulong(row) * W * C + wc] = value;
 """,
-    compile_options={"math_mode": "safe"},
-)
+        compile_options={"math_mode": "safe"},
+    )
 
 
 class SynthSegModel(nn.Module):
@@ -1661,6 +1692,7 @@ class SynthSegModel(nn.Module):
     ) -> None:
         """Construct the selected segmentation, parcellation, and QC graphs."""
         super().__init__()
+        _require_metal()
         if not np.array_equal(np.unique(labels_qc), np.arange(len(np.unique(labels_qc)))):
             raise ModelExecutionError("SynthSeg MLX requires contiguous QC class indices")
         self.variant = parse_variant(robust=robust, fast=fast, v1=v1)
@@ -1801,7 +1833,7 @@ class SynthSegModel(nn.Module):
         if self._accuracy_ops is not None:
             return self._accuracy_ops.gaussian_ndhwc(x, kernel)
         batch, depth, height, width, channels = x.shape
-        return _gaussian_blur(
+        return _gaussian_blur()(
             inputs=[x, kernel],
             template=list(dict(D=depth, H=height, W=width, C=channels, K=kernel.shape[0]).items()),
             grid=(((width * channels + 255) // 256) * 256, depth * height, batch),
@@ -1861,7 +1893,7 @@ class SynthSegModel(nn.Module):
             lo = max(0, start - radius)
             hi = min(depth, stop + radius)
             slab_d = hi - lo
-            part = _gaussian_blur(
+            part = _gaussian_blur()(
                 inputs=[x[:, lo:hi], kernel],
                 template=list(dict(D=slab_d, H=height, W=width, C=channels, K=k_size).items()),
                 grid=(((width * channels + 255) // 256) * 256, slab_d * height, batch),

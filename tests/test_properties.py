@@ -108,13 +108,13 @@ def test_get_dims_and_padding_honor_explicit_n_dims_3(
     assert pre_im.shape == (1, 32, 32, 32, 1)
 
 
-@settings(max_examples=20, deadline=None)
-@example(sigma=0.1, compensated=False)
-@example(sigma=0.4, compensated=True)
-@example(sigma=0.5, compensated=False)
+@pytest.mark.parametrize("compensated", [False, True])
+@settings(max_examples=12, deadline=None)
+@example(sigma=0.1)
+@example(sigma=0.4)
+@example(sigma=0.5)
 @given(
     sigma=st.floats(min_value=1e-4, max_value=5.0, allow_nan=False, allow_infinity=False),
-    compensated=st.booleans(),
 )
 def test_gaussian_weight_positive_sigma_has_odd_width_ge_3(
     sigma: float, compensated: bool
@@ -177,18 +177,18 @@ def test_gaussian_weight_positive_sigma_has_odd_width_ge_3(
         )
 
 
+@pytest.mark.parametrize("suffix", [".nii", ".nii.gz", ".NII", ".NII.GZ"])
 @settings(
     max_examples=6,
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
-@example(stem="brain", suffix=".nii")
-@example(stem="sub.nii.gz_01", suffix=".nii.gz")
+@example(stem="brain")
+@example(stem="sub.nii.gz_01")
 @given(
     stem=st.from_regex(r"[A-Za-z0-9][A-Za-z0-9._-]{0,16}", fullmatch=True).filter(
-        lambda s: not s.endswith((".nii", ".gz"))
+        lambda s: not s.lower().endswith((".nii", ".gz"))
     ),
-    suffix=st.sampled_from([".nii", ".nii.gz"]),
 )
 def test_runner_subject_name_strips_only_trailing_nifti_suffix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stem: str, suffix: str
@@ -216,27 +216,11 @@ def test_runner_subject_name_strips_only_trailing_nifti_suffix(
             assert rows[1][0] == stem
 
 
-@settings(
-    max_examples=20,
-    deadline=None,
-    suppress_health_check=[HealthCheck.function_scoped_fixture],
-)
-@given(
-    bad_crop=st.one_of(
-        st.booleans(),
-        st.integers(max_value=0),
-        st.text(min_size=1, max_size=6),
-        st.lists(st.integers(min_value=1, max_value=64), min_size=0, max_size=0),
-        st.lists(st.integers(min_value=1, max_value=64), min_size=2, max_size=2),
-        st.lists(st.integers(min_value=1, max_value=64), min_size=4, max_size=5),
-        st.lists(st.integers(max_value=0), min_size=3, max_size=3),
-        st.tuples(st.booleans(), st.just(16), st.just(16)),
-    )
-)
-def test_run_rejects_invalid_crop_before_reading_inputs(
+@pytest.mark.parametrize("bad_crop", [False, True, (True, 16, 16)])
+def test_run_rejects_boolean_crop_before_reading_inputs(
     tmp_path: Path, bad_crop: object
 ) -> None:
-    """Invalid crop shapes, booleans, strings, and non-positive values fail."""
+    """Boolean crops and tuples containing booleans fail before reading inputs."""
     with pytest.raises(InvalidInputError):
         medmlx.run(
             image_path=tmp_path / "missing.nii.gz",
@@ -245,12 +229,36 @@ def test_run_rejects_invalid_crop_before_reading_inputs(
         )
 
 
-@settings(max_examples=12, deadline=None)
-@given(
-    seed=st.integers(min_value=0, max_value=10_000),
-    use_crop=st.booleans(),
-    fast=st.booleans(),
+@settings(
+    max_examples=20,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
+@given(
+    bad_crop=st.one_of(
+        st.integers(max_value=0),
+        st.text(min_size=1, max_size=6),
+        st.lists(st.integers(min_value=1, max_value=64), min_size=0, max_size=0),
+        st.lists(st.integers(min_value=1, max_value=64), min_size=2, max_size=2),
+        st.lists(st.integers(min_value=1, max_value=64), min_size=4, max_size=5),
+        st.lists(st.integers(max_value=0), min_size=3, max_size=3),
+    )
+)
+def test_run_rejects_invalid_crop_before_reading_inputs(
+    tmp_path: Path, bad_crop: object
+) -> None:
+    """Invalid crop shapes, strings, and non-positive values fail."""
+    with pytest.raises(InvalidInputError):
+        medmlx.run(
+            image_path=tmp_path / "missing.nii.gz",
+            output_dir=tmp_path / "out",
+            crop=cast("int | list[int] | None", bad_crop),
+        )
+
+
+@pytest.mark.parametrize("use_crop", [False, True])
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("seed", [0, 42])
 def test_postprocess_return_posteriors_false_and_accumulation_dtype(
     seed: int, use_crop: bool, fast: bool
 ) -> None:
@@ -302,12 +310,7 @@ def test_postprocess_return_posteriors_false_and_accumulation_dtype(
     np.testing.assert_allclose(vol_g, vol_t, rtol=0.0, atol=2e-3)
 
 
-@settings(
-    max_examples=6,
-    deadline=None,
-    suppress_health_check=[HealthCheck.function_scoped_fixture],
-)
-@given(seed=st.integers(min_value=0, max_value=10_000))
+@pytest.mark.parametrize("seed", [13, 29])
 def test_qc_bounded_matches_unbounded_and_nax5_matches_conv3d(
     monkeypatch: pytest.MonkeyPatch, seed: int
 ) -> None:

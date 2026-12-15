@@ -16,11 +16,13 @@ License.
 from __future__ import annotations
 
 # Extracted subset; imports and package boundaries adapted for synthseg-mlx.
+import warnings
 from collections.abc import Callable, Sequence
 from typing import cast
 
 import numpy as np
 import numpy.typing as npt
+from medmlx_core.errors import InvalidInputError
 from medmlx_core.postprocess import keep_largest_component
 
 from synthseg_mlx._lab2im import edit_volumes, utils
@@ -40,7 +42,7 @@ def preprocess(
     affine: DoubleArray,
     image_resolution: RealArray,
     ct: bool,
-    target_res: Resolution = 1.,
+    target_res: Resolution = 1.0,
     n_levels: int = 5,
     crop: Size | None = None,
     min_pad: Size | None = None,
@@ -55,8 +57,8 @@ def preprocess(
     before orientation, cropping and normalization, at the source I/O boundary.
 
     Steps, in order: resample to ``target_res`` mm when any voxel size differs by more
-    than 0.05 mm; reorient the axes to RAS (identity reference orientation); optionally center-crop to
-    ``crop`` (each size rounded up to a multiple of ``2 ** n_levels``); clip CT to
+    than 0.05 mm; reorient the axes to RAS (identity reference orientation); optionally
+    center-crop to ``crop`` (each size rounded up to a multiple of ``2 ** n_levels``); clip CT to
     [0, 80] if ``ct``; clip to the 0.5th and 99.5th percentiles and rescale to [0, 1];
     zero-pad, centered, to a multiple of ``2 ** n_levels`` (32) of at least ``min_pad``
     (supply it, as the medmlx runner does); add batch and channel axes.
@@ -70,28 +72,29 @@ def preprocess(
         ``crop``).
 
     Raises:
-        Exception: A bare ``Exception``, as in the source, if the input is not a 3D
-            volume (or a 2D one with too few slices).
+        InvalidInputError: If the input is not a 3D volume (or a 2D one with too few slices).
     """
 
     # Image I/O stays with the caller; retain the source dimension inference.
     im, aff, im_res = image, affine, image_resolution
     n_dims, n_channels = utils.get_dims(list(im.shape))
     if n_dims == 2 and 1 < n_channels < 4:
-        raise Exception('either the input is 2D with several channels, or is 3D with at most 3 slices. '
-                        'Either way, results are going to be poor...')
+        raise InvalidInputError(
+            "either the input is 2D with several channels, or is 3D with at most 3 slices. "
+            "Either way, results are going to be poor..."
+        )
     elif n_dims == 2 and 3 < n_channels < 11:
-        print('warning: input with very few slices')
+        warnings.warn("input with very few slices", stacklevel=2)
         n_dims = 3
     elif n_dims < 3:
-        raise Exception('input should have 3 dimensions, had %s' % n_dims)
+        raise InvalidInputError(f"input should have 3 dimensions, had {n_dims}")
     elif n_dims == 4 and n_channels == 1:
         n_dims = 3
         im = im[..., 0]
     elif n_dims > 3:
-        raise Exception('input should have 3 dimensions, had %s' % n_dims)
+        raise InvalidInputError(f"input should have 3 dimensions, had {n_dims}")
     elif n_channels > 1:
-        print('WARNING: detected more than 1 channel, only keeping the first channel.')
+        warnings.warn("detected more than 1 channel, only keeping the first channel.", stacklevel=2)
         im = im[..., 0]
 
     # resample image if necessary
@@ -103,29 +106,41 @@ def preprocess(
             on_resample(im, aff)
 
     # align image
-    im = edit_volumes.align_volume_to_ref(im, aff, aff_ref=np.eye(4), n_dims=n_dims, return_copy=False)
+    im = edit_volumes.align_volume_to_ref(
+        im, aff, aff_ref=np.eye(4), n_dims=n_dims, return_copy=False
+    )
     shape = list(im.shape[:n_dims])
 
     # crop image if necessary
     if crop is not None:
-        crop = utils.reformat_to_list(crop, length=n_dims, dtype='int')
-        crop_shape = [utils.find_closest_number_divisible_by_m(s, 2 ** n_levels, 'higher') for s in crop]
-        im, crop_idx = edit_volumes.crop_volume(im, cropping_shape=crop_shape, return_crop_idx=True, n_dims=n_dims)
+        crop = utils.reformat_to_list(crop, length=n_dims, dtype="int")
+        crop_shape = [
+            utils.find_closest_number_divisible_by_m(s, 2**n_levels, "higher") for s in crop
+        ]
+        im, crop_idx = edit_volumes.crop_volume(
+            im, cropping_shape=crop_shape, return_crop_idx=True, n_dims=n_dims
+        )
     else:
         crop_idx = None
 
     # normalise image
     if ct:
         im = np.clip(im, 0, 80)
-    im = edit_volumes.rescale_volume(im, new_min=0., new_max=1., min_percentile=0.5, max_percentile=99.5)
+    im = edit_volumes.rescale_volume(
+        im, new_min=0.0, new_max=1.0, min_percentile=0.5, max_percentile=99.5
+    )
 
     # pad image
     input_shape = im.shape[:n_dims]
-    pad_shape = [utils.find_closest_number_divisible_by_m(s, 2 ** n_levels, 'higher') for s in input_shape]
-    min_pad = cast(list[int], utils.reformat_to_list(min_pad, length=n_dims, dtype='int'))
-    min_pad = [utils.find_closest_number_divisible_by_m(s, 2 ** n_levels, 'higher') for s in min_pad]
+    pad_shape = [
+        utils.find_closest_number_divisible_by_m(s, 2**n_levels, "higher") for s in input_shape
+    ]
+    min_pad = cast(list[int], utils.reformat_to_list(min_pad, length=n_dims, dtype="int"))
+    min_pad = [utils.find_closest_number_divisible_by_m(s, 2**n_levels, "higher") for s in min_pad]
     pad_shape = np.maximum(pad_shape, min_pad)
-    im, pad_idx = edit_volumes.pad_volume(im, padding_shape=pad_shape, return_pad_idx=True, n_dims=n_dims)
+    im, pad_idx = edit_volumes.pad_volume(
+        im, padding_shape=pad_shape, return_pad_idx=True, n_dims=n_dims
+    )
 
     # add batch and channel axes
     im = utils.add_axis(im, axis=[0, -1])
@@ -133,10 +148,23 @@ def preprocess(
     return im, aff, im_res, shape, pad_idx, crop_idx
 
 
-def postprocess(post_patch_seg: RealArray | None, post_patch_parc: RealArray | None, shape: Sequence[int], pad_idx: IndexArray, crop_idx: IndexArray | None,
-                labels_segmentation: IndexArray, labels_parcellation: IndexArray, aff: DoubleArray, im_res: RealArray, fast: bool, topology_classes: IndexArray | None, v1: bool,
-                reuse_segmentation: bool=False, volume_dtype: npt.DTypeLike | None=np.float64,
-                return_posteriors: bool=True) -> tuple[LabelArray, RealArray | None, RealArray]:
+def postprocess(
+    post_patch_seg: RealArray | None,
+    post_patch_parc: RealArray | None,
+    shape: Sequence[int],
+    pad_idx: IndexArray,
+    crop_idx: IndexArray | None,
+    labels_segmentation: IndexArray,
+    labels_parcellation: IndexArray,
+    aff: DoubleArray,
+    im_res: RealArray,
+    fast: bool,
+    topology_classes: IndexArray | None,
+    v1: bool,
+    reuse_segmentation: bool = False,
+    volume_dtype: npt.DTypeLike | None = np.float64,
+    return_posteriors: bool = True,
+) -> tuple[LabelArray, RealArray | None, RealArray]:
     """Convert network posteriors into labels, posteriors and soft volumes.
 
     Keeps the largest connected brain component, applies per-topological-class cleanup
@@ -164,7 +192,9 @@ def postprocess(post_patch_seg: RealArray | None, post_patch_parc: RealArray | N
         raise TypeError("post_patch_seg must be a NumPy array")
     post_patch_seg = np.squeeze(cast(RealArray, post_patch_seg))
     if fast | (topology_classes is None):
-        post_patch_seg = edit_volumes.crop_volume_with_idx(post_patch_seg, pad_idx, n_dims=3, return_copy=False)
+        post_patch_seg = edit_volumes.crop_volume_with_idx(
+            post_patch_seg, pad_idx, n_dims=3, return_copy=False
+        )
 
     # keep biggest connected component
     brain_mask = largest_component(np.sum(post_patch_seg[..., 1:], axis=-1) > 0.25)
@@ -187,14 +217,22 @@ def postprocess(post_patch_seg: RealArray | None, post_patch_parc: RealArray | N
     # Labels without topology cleanup still obey the brain mask.
     post_patch_seg_mask[..., 1:] &= brain_mask[..., None]
     # Owned host storage can be reused after inference.
-    post_patch_seg = cast(RealArray, np.multiply(post_patch_seg, post_patch_seg_mask,
-                                 out=post_patch_seg if reuse_segmentation else None))
+    post_patch_seg = cast(
+        RealArray,
+        np.multiply(
+            post_patch_seg, post_patch_seg_mask, out=post_patch_seg if reuse_segmentation else None
+        ),
+    )
     if (not fast) & (topology_classes is not None):
-        post_patch_seg = edit_volumes.crop_volume_with_idx(post_patch_seg, pad_idx, n_dims=3, return_copy=False)
+        post_patch_seg = edit_volumes.crop_volume_with_idx(
+            post_patch_seg, pad_idx, n_dims=3, return_copy=False
+        )
 
     # get hard segmentation
     post_patch_seg /= np.sum(post_patch_seg, axis=-1)[..., np.newaxis]
-    seg_patch = labels_segmentation[argmax_channels(cast(RealArray, post_patch_seg))].astype('int32')
+    seg_patch = labels_segmentation[argmax_channels(cast(RealArray, post_patch_seg))].astype(
+        "int32"
+    )
 
     # postprocess parcellation
     volumes_parc = None
@@ -203,7 +241,9 @@ def postprocess(post_patch_seg: RealArray | None, post_patch_parc: RealArray | N
         if not isinstance(cast(object, post_patch_parc), np.ndarray):
             raise TypeError("post_patch_parc must be a NumPy array")
         post_patch_parc = np.squeeze(post_patch_parc)
-        post_patch_parc = edit_volumes.crop_volume_with_idx(post_patch_parc, pad_idx, n_dims=3, return_copy=False)
+        post_patch_parc = edit_volumes.crop_volume_with_idx(
+            post_patch_parc, pad_idx, n_dims=3, return_copy=False
+        )
         post_patch_parc[..., 0] = (~mask).astype(post_patch_parc.dtype)
         post_patch_parc /= np.sum(post_patch_parc, axis=-1)[..., np.newaxis]
         parcellation = cast(RealArray, post_patch_parc)
@@ -212,35 +252,51 @@ def postprocess(post_patch_seg: RealArray | None, post_patch_parc: RealArray | N
 
     # paste patches back to matrix of original image size
     if crop_idx is not None:
-        # we need to go through this because of the posteriors of the background, otherwise pad_volume would work
-        seg = np.zeros(shape=shape, dtype='int32')
-        seg[crop_idx[0]:crop_idx[3], crop_idx[1]:crop_idx[4], crop_idx[2]:crop_idx[5]] = seg_patch
+        # Keep background posteriors intact instead of delegating to pad_volume.
+        seg = np.zeros(shape=shape, dtype="int32")
+        seg[crop_idx[0] : crop_idx[3], crop_idx[1] : crop_idx[4], crop_idx[2] : crop_idx[5]] = (
+            seg_patch
+        )
         posteriors = None
         if return_posteriors:
             posteriors = np.zeros(shape=[*shape, labels_segmentation.shape[0]])
             posteriors[..., 0] = 1
-            posteriors[crop_idx[0]:crop_idx[3], crop_idx[1]:crop_idx[4], crop_idx[2]:crop_idx[5], :] = post_patch_seg
+            posteriors[
+                crop_idx[0] : crop_idx[3], crop_idx[1] : crop_idx[4], crop_idx[2] : crop_idx[5], :
+            ] = post_patch_seg
     else:
         seg = seg_patch
         posteriors = post_patch_seg if return_posteriors else None
 
     # align prediction back to first orientation
-    seg = edit_volumes.align_volume_to_ref(seg, aff=np.eye(4), aff_ref=aff, n_dims=3, return_copy=False)
+    seg = edit_volumes.align_volume_to_ref(
+        seg, aff=np.eye(4), aff_ref=aff, n_dims=3, return_copy=False
+    )
     if cast(RealArray | None, posteriors) is not None:
-        posteriors = edit_volumes.align_volume_to_ref(cast(RealArray, posteriors), np.eye(4), aff_ref=aff, n_dims=3, return_copy=False)
+        posteriors = edit_volumes.align_volume_to_ref(
+            cast(RealArray, posteriors), np.eye(4), aff_ref=aff, n_dims=3, return_copy=False
+        )
 
     # Background-only margins contribute no foreground volume. When not exported,
     # reduce the oriented crop directly, retaining the old crop restoration's FP64
     # promotion when the caller did not choose an explicit accumulator dtype.
     volume_posteriors = posteriors
     if volume_posteriors is None:
-        volume_posteriors = edit_volumes.align_volume_to_ref(post_patch_seg, np.eye(4), aff_ref=aff, n_dims=3, return_copy=False)
+        volume_posteriors = edit_volumes.align_volume_to_ref(
+            post_patch_seg, np.eye(4), aff_ref=aff, n_dims=3, return_copy=False
+        )
     accumulator = np.float64 if crop_idx is not None and volume_dtype is None else volume_dtype
     volumes = np.sum(volume_posteriors[..., 1:], axis=(0, 1, 2), dtype=accumulator)
     return seg, posteriors, report_volumes(volumes, volumes_parc, labels_segmentation, im_res, v1)
 
 
-def report_volumes(volumes: RealArray, volumes_parc: RealArray | None, labels_segmentation: IndexArray, im_res: RealArray, v1: bool) -> RealArray:
+def report_volumes(
+    volumes: RealArray,
+    volumes_parc: RealArray | None,
+    labels_segmentation: IndexArray,
+    im_res: RealArray,
+    v1: bool,
+) -> RealArray:
     """Turn per-label posterior sums into the reported mm^3 volume row.
 
     ``volumes`` holds the non-background segmentation sums and ``volumes_parc`` the
@@ -251,10 +307,12 @@ def report_volumes(volumes: RealArray, volumes_parc: RealArray | None, labels_se
     if not v1:
         volumes = np.concatenate([np.array([np.sum(volumes)]), volumes])
     if volumes_parc is not None:
-        volumes_parc_left = volumes_parc[:int(len(volumes_parc) / 2)]
-        volumes_parc_right = volumes_parc[int(len(volumes_parc) / 2):]
+        volumes_parc_left = volumes_parc[: int(len(volumes_parc) / 2)]
+        volumes_parc_right = volumes_parc[int(len(volumes_parc) / 2) :]
         volumes_parc_left = volumes_parc_left / np.sum(volumes_parc_left) * total_volume_cortex_left
-        volumes_parc_right = volumes_parc_right / np.sum(volumes_parc_right) * total_volume_cortex_right
+        volumes_parc_right = (
+            volumes_parc_right / np.sum(volumes_parc_right) * total_volume_cortex_right
+        )
         volumes = np.concatenate([volumes, volumes_parc_left, volumes_parc_right])
     return cast(RealArray, np.around(volumes * np.prod(im_res), 3))
 
@@ -267,7 +325,7 @@ def largest_component(mask: BoolArray) -> BoolArray:
 def argmax_channels(posteriors: RealArray) -> LabelArray:
     """Return the channel index of the maximum along the last axis, as int32."""
     # Cropped arrays have row gaps. Bound NumPy's contiguous temporary to one slab.
-    labels = np.empty(posteriors.shape[:-1], dtype='int32')
+    labels = np.empty(posteriors.shape[:-1], dtype="int32")
     for index in range(posteriors.shape[0]):
         labels[index] = np.argmax(posteriors[index], axis=-1)
     return labels

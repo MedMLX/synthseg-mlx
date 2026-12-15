@@ -1,13 +1,25 @@
 """Select the winning label in each channels-last SynthSeg posterior row."""
 
-from typing import cast
+from __future__ import annotations
 
-import mlx.core as mx
-from medmlx_core.typing import MetalKernel
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
-_posterior_argmax = cast(
-    MetalKernel,
-    mx.fast.metal_kernel(
+from medmlx_core.runtime import import_mlx
+from medmlx_core.typing import MetalKernel, MlxRuntime
+
+if TYPE_CHECKING:
+    import mlx.core as mx
+
+
+@lru_cache(maxsize=1)
+def _mx() -> MlxRuntime:
+    return import_mlx()
+
+
+@lru_cache(maxsize=1)
+def _argmax_kernel() -> MetalKernel:
+    return _mx().fast.metal_kernel(
         name="synthseg_posterior_argmax",
         input_names=["scores"],
         output_names=["indices"],
@@ -33,21 +45,21 @@ _posterior_argmax = cast(
         if (lane == 0) indices[voxel] = nan_index < C ? nan_index : winner;
         """,
         compile_options={"math_mode": "safe"},
-    ),
-)
+    )
 
 
 def posterior_indices(scores: mx.array) -> mx.array:
     """Return uint32 channel indices, including MLX's tie and NaN ordering."""
-    if scores.dtype != mx.float32 or not scores.size:
-        return mx.argmax(scores, axis=-1)
+    mlxc = _mx()
+    if scores.dtype != mlxc.float32 or not scores.size:
+        return mlxc.argmax(scores, axis=-1)
     channels = scores.shape[-1]
-    return _posterior_argmax(
+    return _argmax_kernel()(
         inputs=[scores],
         template=[("C", channels)],
         output_shapes=[scores.shape[:-1]],
-        output_dtypes=[mx.uint32],
+        output_dtypes=[mlxc.uint32],
         grid=(32, scores.size // channels, 1),
         threadgroup=(32, 8, 1),
-        stream=mx.gpu,
+        stream=mlxc.gpu,
     )[0]

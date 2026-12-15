@@ -40,10 +40,7 @@ whose top-level `LICENSE.txt` is Apache-2.0.
 
 ## Network and reference provenance
 
-The native MLX network and array engine were moved from RadNN `cbaa1ac` in
-synthseg-mlx commit `333f57dcd5dc821231e922b466d0d9755c1e8768`. The MLX model
-first appears in RadNN commit `b35a3ac0eda371978bb1481bc8663a8e0bcc8393`.
-The native graph uses MLX classes and operators, retaining the SynthSeg network
+The native MLX network and array engine retain the SynthSeg network
 structure, checkpoint layer names and operation order described in
 `docs/development.md` on the `dev` branch.
 

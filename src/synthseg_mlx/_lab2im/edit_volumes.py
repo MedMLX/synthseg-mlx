@@ -24,8 +24,9 @@ These functions are sorted in five categories:
         -get_largest_connected_component
         -compute_hard_volumes
         -compute_distance_map
-3- editing all volumes in a folder: functions are more or less the same as 1, but they now apply to all the volumes
-in a given folder. Thus we provide folder paths rather than numpy arrays as inputs. It contains:
+3- editing all volumes in a folder: functions are more or less the same as 1,
+but they now apply to all the volumes in a given folder. Thus we provide folder
+paths rather than numpy arrays as inputs. It contains:
         -mask_images_in_dir
         -rescale_images_in_dir
         -crop_images_in_dir
@@ -51,7 +52,8 @@ in a given folder. Thus we provide folder paths rather than numpy arrays as inpu
         -upsample_labels_in_dir
         -compute_hard_volumes_in_dir
         -build_atlas
-5- dataset editing: functions for editing datasets (i.e. images with corresponding label maps). It contains:
+5- dataset editing: functions for editing datasets (i.e. images with
+corresponding label maps). It contains:
         -check_images_and_labels
         -crop_dataset_to_minimum_size
         -subdivide_dataset_to_patches
@@ -93,16 +95,24 @@ from synthseg_mlx._typing import (
 )
 
 
-def rescale_volume(volume: RealArray, new_min: float=0, new_max: float=255, min_percentile: float=2, max_percentile: float=98, use_positive_only: bool=False) -> RealArray:
+def rescale_volume(
+    volume: RealArray,
+    new_min: float = 0,
+    new_max: float = 255,
+    min_percentile: float = 2,
+    max_percentile: float = 98,
+    use_positive_only: bool = False,
+) -> RealArray:
     """This function linearly rescales a volume between new_min and new_max.
     :param volume: a numpy array
     :param new_min: (optional) minimum value for the rescaled image.
     :param new_max: (optional) maximum value for the rescaled image.
-    :param min_percentile: (optional) percentile for estimating robust minimum of volume (float in [0,...100]),
-    where 0 = np.min
-    :param max_percentile: (optional) percentile for estimating robust maximum of volume (float in [0,...100]),
-    where 100 = np.max
-    :param use_positive_only: (optional) whether to use only positive values when estimating the min and max percentile
+    :param min_percentile: (optional) percentile for estimating robust minimum of
+    volume (float in [0,...100]), where 0 = np.min
+    :param max_percentile: (optional) percentile for estimating robust maximum of
+    volume (float in [0,...100]), where 100 = np.max
+    :param use_positive_only: (optional) whether to use only positive values when
+    estimating the min and max percentile
     :return: rescaled volume
     """
 
@@ -111,50 +121,116 @@ def rescale_volume(volume: RealArray, new_min: float=0, new_max: float=255, min_
     intensities = new_volume[new_volume > 0] if use_positive_only else new_volume.flatten()
 
     # define min and max intensities in original image for normalisation
-    robust_min = cast(NumericScalar, np.min(intensities) if min_percentile == 0 else np.percentile(intensities, min_percentile))
-    robust_max = cast(NumericScalar, np.max(intensities) if max_percentile == 100 else np.percentile(intensities, max_percentile))
+    robust_min = cast(
+        NumericScalar,
+        np.min(intensities) if min_percentile == 0 else np.percentile(intensities, min_percentile),
+    )
+    robust_max = cast(
+        NumericScalar,
+        np.max(intensities)
+        if max_percentile == 100
+        else np.percentile(intensities, max_percentile),
+    )
 
     # trim values outside range
     new_volume = np.clip(new_volume, robust_min, robust_max)
 
     # rescale image
     if robust_min != robust_max:
-        return cast(RealArray, new_min + (new_volume - robust_min) / (robust_max - robust_min) * (new_max - new_min))
+        return cast(
+            RealArray,
+            new_min + (new_volume - robust_min) / (robust_max - robust_min) * (new_max - new_min),
+        )
     else:  # avoid dividing by zero
         return np.zeros_like(new_volume)
 
 
 @overload
-def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, aff: None = None, return_crop_idx: Literal[False] = False, mode: str = "center", n_dims: int | None = None) -> V: ...
+def crop_volume[V: RealArray](
+    volume: V,
+    cropping_margin: Size | None = None,
+    cropping_shape: Size | None = None,
+    aff: None = None,
+    return_crop_idx: Literal[False] = False,
+    mode: str = "center",
+    n_dims: int | None = None,
+) -> V: ...
 @overload
-def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, aff: None = None, *, return_crop_idx: Literal[True], mode: str = "center", n_dims: int | None = None) -> tuple[V, IndexArray]: ...
+def crop_volume[V: RealArray](
+    volume: V,
+    cropping_margin: Size | None = None,
+    cropping_shape: Size | None = None,
+    aff: None = None,
+    *,
+    return_crop_idx: Literal[True],
+    mode: str = "center",
+    n_dims: int | None = None,
+) -> tuple[V, IndexArray]: ...
 @overload
-def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, *, aff: DoubleArray, return_crop_idx: Literal[False] = False, mode: str = "center", n_dims: int | None = None) -> tuple[V, DoubleArray]: ...
+def crop_volume[V: RealArray](
+    volume: V,
+    cropping_margin: Size | None = None,
+    cropping_shape: Size | None = None,
+    *,
+    aff: DoubleArray,
+    return_crop_idx: Literal[False] = False,
+    mode: str = "center",
+    n_dims: int | None = None,
+) -> tuple[V, DoubleArray]: ...
 @overload
-def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, *, aff: DoubleArray, return_crop_idx: Literal[True], mode: str = "center", n_dims: int | None = None) -> tuple[V, DoubleArray, IndexArray]: ...
+def crop_volume[V: RealArray](
+    volume: V,
+    cropping_margin: Size | None = None,
+    cropping_shape: Size | None = None,
+    *,
+    aff: DoubleArray,
+    return_crop_idx: Literal[True],
+    mode: str = "center",
+    n_dims: int | None = None,
+) -> tuple[V, DoubleArray, IndexArray]: ...
 @overload
-def crop_volume[V: RealArray](volume: V, cropping_margin: Size | None = None, cropping_shape: Size | None = None, aff: DoubleArray | None = None, return_crop_idx: bool = False, mode: str = "center", n_dims: int | None = None) -> V | tuple[RealArray, ...]: ...
+def crop_volume[V: RealArray](
+    volume: V,
+    cropping_margin: Size | None = None,
+    cropping_shape: Size | None = None,
+    aff: DoubleArray | None = None,
+    return_crop_idx: bool = False,
+    mode: str = "center",
+    n_dims: int | None = None,
+) -> V | tuple[RealArray, ...]: ...
 
-def crop_volume(volume: RealArray, cropping_margin: Size | None=None, cropping_shape: Size | None=None, aff: DoubleArray | None=None, return_crop_idx: bool=False, mode: str='center', n_dims: int | None=None) -> RealArray | tuple[RealArray, ...]:
+
+def crop_volume(
+    volume: RealArray,
+    cropping_margin: Size | None = None,
+    cropping_shape: Size | None = None,
+    aff: DoubleArray | None = None,
+    return_crop_idx: bool = False,
+    mode: str = "center",
+    n_dims: int | None = None,
+) -> RealArray | tuple[RealArray, ...]:
     """Crop volume by a given margin, or to a given shape.
     :param volume: 2d or 3d numpy array (possibly with multiple channels)
-    :param cropping_margin: (optional) margin by which to crop the volume. The cropping margin is applied on both sides.
-    Can be an int, sequence or 1d numpy array of size n_dims. Should be given if cropping_shape is None.
-    :param cropping_shape: (optional) shape to which the volume will be cropped. Can be an int, sequence or 1d numpy
-    array of size n_dims. Should be given if cropping_margin is None.
-    :param aff: (optional) affine matrix of the input volume.
-    If not None, this function also returns an updated version of the affine matrix for the cropped volume.
-    :param return_crop_idx: (optional) whether to return the cropping indices used to crop the given volume.
-    :param mode: (optional) if cropping_shape is not None, whether to extract the centre of the image (mode='center'),
-    or to randomly crop the volume to the provided shape (mode='random'). Default is 'center'.
-    :return: cropped volume, corresponding affine matrix if aff is not None, and cropping indices if return_crop_idx is
-    True (in that order).
+    :param cropping_margin: (optional) margin by which to crop the volume. The margin
+    is applied on both sides. Can be an int, sequence or 1d numpy array of size
+    n_dims. Should be given if cropping_shape is None.
+    :param cropping_shape: (optional) shape to which the volume will be cropped. Can
+    be an int, sequence or 1d numpy array of size n_dims. Should be given if
+    cropping_margin is None.
+    :param aff: (optional) affine matrix of the input volume. If not None, this
+    function also returns an updated version of the affine matrix for the cropped
+    volume.
+    :param return_crop_idx: (optional) whether to return the cropping indices used to
+    crop the given volume.
+    :param mode: (optional) if cropping_shape is not None, whether to extract the
+    centre of the image (mode='center'), or to randomly crop the volume to the
+    provided shape (mode='random'). Default is 'center'.
+    :return: cropped volume, corresponding affine matrix if aff is not None, and
+    cropping indices if return_crop_idx is True (in that order).
     """
 
-    assert (cropping_margin is not None) | (cropping_shape is not None), \
-        'cropping_margin or cropping_shape should be provided'
-    assert not ((cropping_margin is not None) & (cropping_shape is not None)), \
-        'only one of cropping_margin or cropping_shape should be provided'
+    if (cropping_margin is None) == (cropping_shape is None):
+        raise ValueError("Exactly one of cropping_margin or cropping_shape must be provided")
 
     # get info
     new_volume = volume.copy()
@@ -166,25 +242,35 @@ def crop_volume(volume: RealArray, cropping_margin: Size | None=None, cropping_s
         cropping_margin = cast(list[int], utils.reformat_to_list(cropping_margin, length=n_dims))
         do_cropping = np.array(vol_shape[:n_dims]) > 2 * np.array(cropping_margin)
         min_crop_idx = [cropping_margin[i] if do_cropping[i] else 0 for i in range(n_dims)]
-        max_crop_idx = [vol_shape[i] - cropping_margin[i] if do_cropping[i] else vol_shape[i] for i in range(n_dims)]
+        max_crop_idx = [
+            vol_shape[i] - cropping_margin[i] if do_cropping[i] else vol_shape[i]
+            for i in range(n_dims)
+        ]
     else:
         cropping_shape = cast(list[int], utils.reformat_to_list(cropping_shape, length=n_dims))
-        if mode != 'center':
-            raise ValueError('mode should be "center", had %s' % mode)
-        min_crop_idx = np.maximum([int((vol_shape[i] - cropping_shape[i]) / 2) for i in range(n_dims)], 0)
-        max_crop_idx = np.minimum([min_crop_idx[i] + cropping_shape[i] for i in range(n_dims)],
-                                  np.array(vol_shape)[:n_dims])
+        if mode != "center":
+            raise ValueError(f'mode should be "center", had {mode}')
+        min_crop_idx = np.maximum(
+            [int((vol_shape[i] - cropping_shape[i]) / 2) for i in range(n_dims)], 0
+        )
+        max_crop_idx = np.minimum(
+            [min_crop_idx[i] + cropping_shape[i] for i in range(n_dims)],
+            np.array(vol_shape)[:n_dims],
+        )
     crop_idx = np.concatenate([np.array(min_crop_idx), np.array(max_crop_idx)])
 
     # crop volume
     if n_dims == 2:
-        new_volume = new_volume[crop_idx[0]: crop_idx[2], crop_idx[1]: crop_idx[3], ...]
+        new_volume = new_volume[crop_idx[0] : crop_idx[2], crop_idx[1] : crop_idx[3], ...]
     elif n_dims == 3:
-        new_volume = new_volume[crop_idx[0]: crop_idx[3], crop_idx[1]: crop_idx[4], crop_idx[2]: crop_idx[5], ...]
+        new_volume = new_volume[
+            crop_idx[0] : crop_idx[3], crop_idx[1] : crop_idx[4], crop_idx[2] : crop_idx[5], ...
+        ]
 
     # sort outputs
     output = [new_volume]
     if aff is not None:
+        aff = aff.copy()
         aff[0:3, -1] = aff[0:3, -1] + aff[:3, :3] @ np.array(min_crop_idx)
         output.append(aff)
     if return_crop_idx:
@@ -193,21 +279,46 @@ def crop_volume(volume: RealArray, cropping_margin: Size | None=None, cropping_s
 
 
 @overload
-def crop_volume_with_idx[V: RealArray](volume: V, crop_idx: IndexArray, aff: None = None, n_dims: int | None = None, return_copy: bool = True) -> V: ...
+def crop_volume_with_idx[V: RealArray](
+    volume: V,
+    crop_idx: IndexArray,
+    aff: None = None,
+    n_dims: int | None = None,
+    return_copy: bool = True,
+) -> V: ...
 @overload
-def crop_volume_with_idx[V: RealArray](volume: V, crop_idx: IndexArray, aff: DoubleArray, n_dims: int | None = None, return_copy: bool = True) -> tuple[V, DoubleArray]: ...
+def crop_volume_with_idx[V: RealArray](
+    volume: V,
+    crop_idx: IndexArray,
+    aff: DoubleArray,
+    n_dims: int | None = None,
+    return_copy: bool = True,
+) -> tuple[V, DoubleArray]: ...
 @overload
-def crop_volume_with_idx[V: RealArray](volume: V, crop_idx: IndexArray, aff: DoubleArray | None = None, n_dims: int | None = None, return_copy: bool = True) -> V | tuple[V, DoubleArray]: ...
+def crop_volume_with_idx[V: RealArray](
+    volume: V,
+    crop_idx: IndexArray,
+    aff: DoubleArray | None = None,
+    n_dims: int | None = None,
+    return_copy: bool = True,
+) -> V | tuple[V, DoubleArray]: ...
 
-def crop_volume_with_idx(volume: RealArray, crop_idx: IndexArray, aff: DoubleArray | None=None, n_dims: int | None=None, return_copy: bool=True) -> RealArray | tuple[RealArray, RealArray]:
+
+def crop_volume_with_idx(
+    volume: RealArray,
+    crop_idx: IndexArray,
+    aff: DoubleArray | None = None,
+    n_dims: int | None = None,
+    return_copy: bool = True,
+) -> RealArray | tuple[RealArray, RealArray]:
     """Crop a volume with given indices.
     :param volume: a 2d or 3d numpy array
-    :param crop_idx: cropping indices, in the order [lower_bound_dim_1, ..., upper_bound_dim_1, ...].
-    Can be a list or a 1d numpy array.
-    :param aff: (optional) if aff is specified, this function returns an updated affine matrix of the volume after
-    cropping.
-    :param n_dims: (optional) number of dimensions (excluding channels) of the volume. If not provided, n_dims is
-    inferred as half the number of crop indices.
+    :param crop_idx: cropping indices, ordered as
+    [lower_bound_dim_1, ..., upper_bound_dim_1, ...]. Can be a list or 1d ndarray.
+    :param aff: (optional) if aff is specified, this function returns an updated
+    affine matrix of the volume after cropping.
+    :param n_dims: (optional) number of dimensions (excluding channels) of the volume.
+    If not provided, n_dims is inferred as half the number of crop indices.
     :param return_copy: (optional) whether to return the original volume or a copy. Default is copy.
     :return: the cropped volume, and the updated affine matrix if aff is not None.
     """
@@ -218,13 +329,16 @@ def crop_volume_with_idx(volume: RealArray, crop_idx: IndexArray, aff: DoubleArr
 
     # crop image
     if n_dims == 2:
-        new_volume = new_volume[crop_idx[0]:crop_idx[2], crop_idx[1]:crop_idx[3], ...]
+        new_volume = new_volume[crop_idx[0] : crop_idx[2], crop_idx[1] : crop_idx[3], ...]
     elif n_dims == 3:
-        new_volume = new_volume[crop_idx[0]:crop_idx[3], crop_idx[1]:crop_idx[4], crop_idx[2]:crop_idx[5], ...]
+        new_volume = new_volume[
+            crop_idx[0] : crop_idx[3], crop_idx[1] : crop_idx[4], crop_idx[2] : crop_idx[5], ...
+        ]
     else:
-        raise Exception('cannot crop volumes with more than 3 dimensions')
+        raise ValueError("cannot crop volumes with more than 3 dimensions")
 
     if aff is not None:
+        aff = aff.copy()
         aff[0:3, -1] = aff[0:3, -1] + aff[:3, :3] @ crop_idx[:3]
         return new_volume, aff
     else:
@@ -232,24 +346,70 @@ def crop_volume_with_idx(volume: RealArray, crop_idx: IndexArray, aff: DoubleArr
 
 
 @overload
-def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, aff: None = None, return_pad_idx: Literal[False] = False, n_dims: int | None = None) -> V: ...
+def pad_volume[V: RealArray](
+    volume: V,
+    padding_shape: Size,
+    padding_value: float = 0,
+    aff: None = None,
+    return_pad_idx: Literal[False] = False,
+    n_dims: int | None = None,
+) -> V: ...
 @overload
-def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, aff: None = None, *, return_pad_idx: Literal[True], n_dims: int | None = None) -> tuple[V, IndexArray]: ...
+def pad_volume[V: RealArray](
+    volume: V,
+    padding_shape: Size,
+    padding_value: float = 0,
+    aff: None = None,
+    *,
+    return_pad_idx: Literal[True],
+    n_dims: int | None = None,
+) -> tuple[V, IndexArray]: ...
 @overload
-def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, *, aff: DoubleArray, return_pad_idx: Literal[False] = False, n_dims: int | None = None) -> tuple[V, DoubleArray]: ...
+def pad_volume[V: RealArray](
+    volume: V,
+    padding_shape: Size,
+    padding_value: float = 0,
+    *,
+    aff: DoubleArray,
+    return_pad_idx: Literal[False] = False,
+    n_dims: int | None = None,
+) -> tuple[V, DoubleArray]: ...
 @overload
-def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, *, aff: DoubleArray, return_pad_idx: Literal[True], n_dims: int | None = None) -> tuple[V, DoubleArray, IndexArray]: ...
+def pad_volume[V: RealArray](
+    volume: V,
+    padding_shape: Size,
+    padding_value: float = 0,
+    *,
+    aff: DoubleArray,
+    return_pad_idx: Literal[True],
+    n_dims: int | None = None,
+) -> tuple[V, DoubleArray, IndexArray]: ...
 @overload
-def pad_volume[V: RealArray](volume: V, padding_shape: Size, padding_value: float = 0, aff: DoubleArray | None = None, return_pad_idx: bool = False, n_dims: int | None = None) -> V | tuple[RealArray, ...]: ...
+def pad_volume[V: RealArray](
+    volume: V,
+    padding_shape: Size,
+    padding_value: float = 0,
+    aff: DoubleArray | None = None,
+    return_pad_idx: bool = False,
+    n_dims: int | None = None,
+) -> V | tuple[RealArray, ...]: ...
 
-def pad_volume(volume: RealArray, padding_shape: Size, padding_value: float=0, aff: DoubleArray | None=None, return_pad_idx: bool=False, n_dims: int | None=None) -> RealArray | tuple[RealArray, ...]:
+
+def pad_volume(
+    volume: RealArray,
+    padding_shape: Size,
+    padding_value: float = 0,
+    aff: DoubleArray | None = None,
+    return_pad_idx: bool = False,
+    n_dims: int | None = None,
+) -> RealArray | tuple[RealArray, ...]:
     """Pad volume to a given shape
     :param volume: volume to be padded
     :param padding_shape: shape to pad volume to. Can be a number, a sequence or a 1d numpy array.
     :param padding_value: (optional) value used for padding
     :param aff: (optional) affine matrix of the volume
-    :param return_pad_idx: (optional) the pad_idx corresponds to the indices where we should crop the resulting
-    padded image (ie the output of this function) to go back to the original volume (ie the input of this function).
+    :param return_pad_idx: (optional) indices where we should crop the resulting padded
+    image (output) to go back to the original volume (input).
     :return: padded volume, and updated affine matrix if aff is not None.
     """
 
@@ -257,23 +417,27 @@ def pad_volume(volume: RealArray, padding_shape: Size, padding_value: float=0, a
     new_volume = volume.copy()
     vol_shape = new_volume.shape
     n_dims, n_channels = utils.get_dims(vol_shape, n_dims=n_dims)
-    padding_shape = utils.reformat_to_list(padding_shape, length=n_dims, dtype='int')
+    padding_shape = utils.reformat_to_list(padding_shape, length=n_dims, dtype="int")
 
     # check if need to pad
-    if np.any(np.array(padding_shape, dtype='int32') > np.array(vol_shape[:n_dims], dtype='int32')):
-
+    if np.any(np.array(padding_shape, dtype="int32") > np.array(vol_shape[:n_dims], dtype="int32")):
         # get padding margins
-        min_margins = np.maximum(np.int32(np.floor((np.array(padding_shape) - np.array(vol_shape)[:n_dims]) / 2)), 0)
-        max_margins = np.maximum(np.int32(np.ceil((np.array(padding_shape) - np.array(vol_shape)[:n_dims]) / 2)), 0)
+        min_margins = np.maximum(
+            np.int32(np.floor((np.array(padding_shape) - np.array(vol_shape)[:n_dims]) / 2)), 0
+        )
+        max_margins = np.maximum(
+            np.int32(np.ceil((np.array(padding_shape) - np.array(vol_shape)[:n_dims]) / 2)), 0
+        )
         pad_idx = np.concatenate([min_margins, min_margins + np.array(vol_shape[:n_dims])])
         pad_margins = tuple([(min_margins[i], max_margins[i]) for i in range(n_dims)])
         if n_channels > 1:
-            pad_margins = tuple(list(pad_margins) + [(0, 0)])
+            pad_margins = (*list(pad_margins), (0, 0))
 
         # pad volume
-        new_volume = np.pad(new_volume, pad_margins, mode='constant', constant_values=padding_value)
+        new_volume = np.pad(new_volume, pad_margins, mode="constant", constant_values=padding_value)
 
         if aff is not None:
+            aff = aff.copy()
             if n_dims == 2:
                 min_margins = np.append(min_margins, 0)
             aff[:-1, -1] = aff[:-1, -1] - aff[:-1, :-1] @ min_margins
@@ -290,27 +454,35 @@ def pad_volume(volume: RealArray, padding_shape: Size, padding_value: float=0, a
     return output[0] if len(output) == 1 else tuple(output)
 
 
-def resample_volume(volume: RealArray, aff: DoubleArray, new_vox_size: Resolution, interpolation: str='linear', blur: bool=True) -> tuple[RealArray, DoubleArray]:
+def resample_volume(
+    volume: RealArray,
+    aff: DoubleArray,
+    new_vox_size: Resolution,
+    interpolation: str = "linear",
+    blur: bool = True,
+) -> tuple[RealArray, DoubleArray]:
     """Resize voxels to a provided size and return an adjusted affine.
     :param volume: a numpy array
     :param aff: affine matrix of the volume
     :param new_vox_size: new voxel size (3 - element numpy vector) in mm
-    :param interpolation: (optional) type of interpolation. Can be 'linear' or 'nearest'. Default is 'linear'.
+    :param interpolation: (optional) type of interpolation: 'linear' or 'nearest'. Default is
+    'linear'.
     :param blur: (optional) whether to blur before resampling. Upsampled axes use zero
     blur; unchanged and downsampled axes use the source Gaussian rule. Default is True.
     :return: new volume and affine matrix
     """
 
+    volume_in = np.asarray(volume, dtype=np.float64)
     pixdim = np.sqrt(np.sum(aff * aff, axis=0))[:-1]
     new_vox_size = np.array(new_vox_size)
     factor = pixdim / new_vox_size
     sigmas = 0.25 / factor
     sigmas[factor > 1] = 0  # don't blur if upsampling
 
-    volume_filt = gaussian_filter(volume, sigmas) if blur else volume
+    volume_filt = gaussian_filter(volume_in, sigmas) if blur else volume_in
 
     new_shape = np.ceil(volume_filt.shape * factor).astype(int)
-    start = - (factor - 1) / (2 * factor)
+    start = -(factor - 1) / (2 * factor)
     step = 1.0 / factor
 
     xi = cast(DoubleArray, start[0] + step[0] * np.arange(new_shape[0], dtype=np.float64))
@@ -323,15 +495,27 @@ def resample_volume(volume: RealArray, aff: DoubleArray, new_vox_size: Resolutio
     yi[yi > (volume_filt.shape[1] - 1)] = volume_filt.shape[1] - 1
     zi[zi > (volume_filt.shape[2] - 1)] = volume_filt.shape[2] - 1
 
-    xig, yig, zig = np.meshgrid(xi, yi, zi, indexing='ij', sparse=True)
-    if interpolation == 'linear':
+    xig, yig, zig = np.meshgrid(xi, yi, zi, indexing="ij", sparse=True)
+    if interpolation == "linear":
         # Keep the original grid, boundary clamping and float64 interpolation output.
         coordinates = np.array(np.broadcast_arrays(xig, yig, zig))
-        volume2 = map_coordinates(volume_filt, coordinates, order=1, mode='nearest', prefilter=False,
-                                  output=np.result_type(volume_filt.dtype, np.float64))
+        volume2 = map_coordinates(
+            volume_filt,
+            coordinates,
+            order=1,
+            mode="nearest",
+            prefilter=False,
+            output=np.result_type(volume_filt.dtype, np.float64),
+        )
     else:
         axes = tuple(cast(IntegerGridApi, np).arange(size) for size in volume_filt.shape)
-        interpolator = RegularGridInterpolator(axes, volume_filt, method=cast(Literal["linear", "nearest", "slinear", "cubic", "quintic", "pchip"], interpolation))
+        interpolator = RegularGridInterpolator(
+            axes,
+            volume_filt,
+            method=cast(
+                Literal["linear", "nearest", "slinear", "cubic", "quintic", "pchip"], interpolation
+            ),
+        )
         volume2 = interpolator((xig, yig, zig))
 
     aff2 = aff.copy()
@@ -342,10 +526,11 @@ def resample_volume(volume: RealArray, aff: DoubleArray, new_vox_size: Resolutio
     return volume2, aff2
 
 
-def get_ras_axes(aff: DoubleArray, n_dims: int=3) -> IntArray:
-    """This function finds the RAS axes corresponding to each dimension of a volume, based on its affine matrix.
+def get_ras_axes(aff: DoubleArray, n_dims: int = 3) -> IntArray:
+    """Find the RAS axes corresponding to each volume dimension from its affine matrix.
     :param aff: invertible square affine matrix, with at least n_dims rows and columns.
-    :param n_dims: number of dimensions (excluding channels) of the volume corresponding to the provided affine matrix.
+    :param n_dims: number of dimensions (excluding channels) of the volume matching the
+    provided affine matrix.
     :return: one numpy 1d array of length n_dims with the axes corresponding to RAS orientations.
     """
     aff_inverted = np.linalg.inv(aff)
@@ -360,20 +545,50 @@ def get_ras_axes(aff: DoubleArray, n_dims: int=3) -> IntArray:
 
 
 @overload
-def align_volume_to_ref[V: RealArray](volume: V, aff: DoubleArray, aff_ref: DoubleArray | None = None, return_aff: Literal[False] = False, n_dims: int | None = None, return_copy: bool = True) -> V: ...
+def align_volume_to_ref[V: RealArray](
+    volume: V,
+    aff: DoubleArray,
+    aff_ref: DoubleArray | None = None,
+    return_aff: Literal[False] = False,
+    n_dims: int | None = None,
+    return_copy: bool = True,
+) -> V: ...
 @overload
-def align_volume_to_ref[V: RealArray](volume: V, aff: DoubleArray, aff_ref: DoubleArray | None = None, *, return_aff: Literal[True], n_dims: int | None = None, return_copy: bool = True) -> tuple[V, DoubleArray]: ...
+def align_volume_to_ref[V: RealArray](
+    volume: V,
+    aff: DoubleArray,
+    aff_ref: DoubleArray | None = None,
+    *,
+    return_aff: Literal[True],
+    n_dims: int | None = None,
+    return_copy: bool = True,
+) -> tuple[V, DoubleArray]: ...
 @overload
-def align_volume_to_ref[V: RealArray](volume: V, aff: DoubleArray, aff_ref: DoubleArray | None = None, return_aff: bool = False, n_dims: int | None = None, return_copy: bool = True) -> V | tuple[V, DoubleArray]: ...
+def align_volume_to_ref[V: RealArray](
+    volume: V,
+    aff: DoubleArray,
+    aff_ref: DoubleArray | None = None,
+    return_aff: bool = False,
+    n_dims: int | None = None,
+    return_copy: bool = True,
+) -> V | tuple[V, DoubleArray]: ...
 
-def align_volume_to_ref(volume: RealArray, aff: DoubleArray, aff_ref: DoubleArray | None=None, return_aff: bool=False, n_dims: int | None=None, return_copy: bool=True) -> RealArray | tuple[RealArray, RealArray]:
-    """This function aligns a volume to a reference orientation (axis and direction) specified by an affine matrix.
+
+def align_volume_to_ref(
+    volume: RealArray,
+    aff: DoubleArray,
+    aff_ref: DoubleArray | None = None,
+    return_aff: bool = False,
+    n_dims: int | None = None,
+    return_copy: bool = True,
+) -> RealArray | tuple[RealArray, RealArray]:
+    """Align a volume to a reference orientation (axis and direction) from an affine.
     :param volume: a numpy array
     :param aff: affine matrix of the floating volume
     :param aff_ref: (optional) affine matrix of the target orientation. Default is identity matrix.
     :param return_aff: (optional) whether to return the affine matrix of the aligned volume
-    :param n_dims: (optional) number of dimensions (excluding channels) of the volume. If not provided, n_dims will be
-    inferred from the input volume.
+    :param n_dims: (optional) number of dimensions (excluding channels) of the volume.
+    If not provided, n_dims will be inferred from the input volume.
     :param return_copy: (optional) whether to return the original volume or a copy. Default is copy.
     :return: aligned volume, with corresponding affine matrix if return_aff is True.
     """
@@ -399,14 +614,17 @@ def align_volume_to_ref(volume: RealArray, aff: DoubleArray, aff_ref: DoubleArra
             new_volume = np.swapaxes(new_volume, ras_axes_flo[i], ras_axes_ref[i])
             swapped_axis_idx = np.where(ras_axes_flo == ras_axes_ref[i])
             # NumPy 2 requires an explicit scalar for this one-element assignment.
-            ras_axes_flo[swapped_axis_idx], ras_axes_flo[i] = ras_axes_flo[i], ras_axes_flo[swapped_axis_idx].item()
+            ras_axes_flo[swapped_axis_idx], ras_axes_flo[i] = (
+                ras_axes_flo[i],
+                ras_axes_flo[swapped_axis_idx].item(),
+            )
 
     # align directions
     dot_products = np.sum(aff_flo[:3, :3] * aff_ref[:3, :3], axis=0)
     for i in range(n_dims):
         if dot_products[i] < 0:
             new_volume = np.flip(new_volume, axis=i)
-            aff_flo[:, i] = - aff_flo[:, i]
+            aff_flo[:, i] = -aff_flo[:, i]
             aff_flo[:3, 3] = aff_flo[:3, 3] - aff_flo[:3, i] * (new_volume.shape[i] - 1)
 
     if return_aff:

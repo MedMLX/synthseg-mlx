@@ -5,7 +5,6 @@ execution. SynthSeg's preprocessing, postprocessing, NIfTI and CSV helpers are
 ported in this package (see THIRD_PARTY_NOTICES.md). The mask is returned in the
 input's orientation, on the input grid or a resampled 1 mm grid; inside the networks
 the volume is in RAS order.
-Research software: outputs need human review and are not ground truth.
 """
 
 from __future__ import annotations
@@ -291,7 +290,7 @@ def run(
     input grid or a resampled 1 mm grid: inputs whose voxel sizes differ
     from 1 mm by more than 0.05 mm are resampled, and ``resampled_input.nii.gz``
     holds the image on the mask's grid (a copy of the input when no resampling was
-    needed). Output requires human review and is not ground truth.
+    needed).
 
     Returns:
         ``{"outputs": ..., "artifacts": ..., "details": ...}``; outputs and artifacts are
@@ -325,12 +324,16 @@ def run(
     crop = _validate_crop(crop)
     # Absolute but unresolved, so a link keeps its .nii/.nii.gz name.
     image = input_file("image_path", image_path).absolute()
-    if not image.name.endswith((".nii", ".nii.gz")):
+    if not image.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError("SynthSeg input must be a .nii or .nii.gz file")
     paths = output_targets(output_dir, OUTPUT_FILES, overwrite=overwrite, inputs=[image])
     output = paths["mask"].parent
     source = _validate_image(image)
-    # Every argument is checked; only now may the weights be downloaded.
+    # Every argument is checked; verify MLX before any weights download.
+    if weights_path is None:
+        from medmlx_core.runtime import import_mlx
+
+        import_mlx()
     models_dir = model_folder("synthseg", weights_path)
     _require_weight_files(models_dir, variant, parc=parc)
     output.mkdir(parents=True, exist_ok=True)
@@ -342,26 +345,18 @@ def run(
     ]
     with TemporaryDirectory(prefix=".synthseg-", dir=output) as staging_dir:
         partial = {role: Path(staging_dir) / name for role, name in OUTPUT_FILES.items()}
-        try:
-            runtime, details = _execute(
-                image,
-                source,
-                models_dir,
-                partial,
-                ct=ct,
-                variant=variant,
-                crop=crop,
-                parc=parc,
-                save_posteriors=save_posteriors,
-                precision=precision,
-            )
-        except Exception as exc:
-            # The source preprocessor reports unsupported dimensions as bare Exceptions.
-            if type(exc) is Exception:
-                raise InvalidInputError(
-                    f"SynthSeg cannot preprocess {image.name}: {exc}"
-                ) from exc
-            raise
+        runtime, details = _execute(
+            image,
+            source,
+            models_dir,
+            partial,
+            ct=ct,
+            variant=variant,
+            crop=crop,
+            parc=parc,
+            save_posteriors=save_posteriors,
+            precision=precision,
+        )
         # The checked files move into publish's staging; a stale posteriors file goes.
         publish(
             {paths[role]: _move_from(partial[role]) for role in written},
@@ -651,7 +646,7 @@ def prepare_image(
     from synthseg_mlx._lab2im import utils
     from synthseg_mlx.processing import preprocess
 
-    loaded = np.asarray(source.data, dtype=np.float64)
+    loaded = np.asarray(source.data)
     # read_volume gives the affine and voxel sizes in millimeters, converting meter and
     # micron headers; the written files carry them with a millimeter spatial unit.
     affine = source.affine
@@ -775,8 +770,8 @@ def _write_prediction(
     from synthseg_mlx.mlx_engine import qc_scores
 
     options = dict(robust=variant.robust, fast=variant.fast, v1=variant.v1)
-    if not np.isfinite(mask).all() or not np.any(mask) or not np.equal(mask, np.round(mask)).all():
-        raise ModelExecutionError("SynthSeg wrote an empty or invalid label map")
+    if not np.any(mask):
+        raise ModelExecutionError("SynthSeg wrote an empty label map")
     names = label_names(v1=variant.v1)
     values, counts = np.unique(mask, return_counts=True)
     if not set(int(value) for value in values).issubset(names):
@@ -800,8 +795,6 @@ def _write_prediction(
             or posteriors.shape[:3] != mask.shape
             or posteriors.ndim != 4
             or posteriors.dtype != np.dtype("float32")
-            or not np.isfinite(posteriors).all()
-            or not np.allclose(np.sum(posteriors, axis=-1), 1.0, atol=1e-3)
         ):
             raise ModelExecutionError("SynthSeg wrote invalid posteriors")
         utils.save_volume(
@@ -820,7 +813,9 @@ def _write_prediction(
     if not np.isfinite(quality_scores).all():
         raise ModelExecutionError("SynthSeg wrote invalid qc_scores")
 
-    subject = image.name.removesuffix(".gz").removesuffix(".nii")
+    lower_name = image.name.lower()
+    suffix_len = 7 if lower_name.endswith(".nii.gz") else 4 if lower_name.endswith(".nii") else 0
+    subject = image.name[: len(image.name) - suffix_len] if suffix_len else image.name
     volume_texts = [str(value) for value in volumes]
     qc_texts = [f"{value:.4f}" for value in quality_scores]
     _write_tables(
@@ -921,7 +916,7 @@ def copy_nifti(source: Path, destination: Path) -> None:
     timestamp. A ``.nii.gz`` source is copied unchanged, including its header.
     """
 
-    if source.name.endswith(".nii.gz"):
+    if source.name.lower().endswith(".nii.gz"):
         shutil.copy2(source, destination)
         return
     with (

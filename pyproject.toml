@@ -38,7 +38,7 @@ keywords = [
   "parcellation",
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.5,<0.4",
+  "medmlx-core[nifti]>=0.3.7,<0.4",
   "mlx==0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.0,<3",
@@ -81,12 +81,6 @@ target-version = "py313"
 extend-select = ["TID251", "TID252", "ANN401"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
-[tool.ruff.lint.per-file-ignores]
-# Preserve the upstream numerical statements and formatting verbatim.
-"src/synthseg_mlx/processing.py" = ["E501", "UP", "SIM", "RUF"]
-"src/synthseg_mlx/labels.py" = ["E501", "UP", "SIM", "RUF"]
-"src/synthseg_mlx/_lab2im/*.py" = ["E501", "UP", "SIM", "RUF"]
-
 [tool.pyright]
 stubPath = "typings"
 include = ["scripts", "src", "tests", "typings"]
@@ -111,9 +105,6 @@ only-include = [
   "LICENSE",
   "THIRD_PARTY_NOTICES.md",
 ]
-
-[tool.uv.sources]
-medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "6e4fb5a563032284780dd5b8d91f5c5cef5c4904", subdirectory = "packages/core" }
 
 [tool.uv]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]

@@ -31,7 +31,8 @@ from synthseg_mlx._typing import (
 
 
 def get_flip_indices(
-    labels_segmentation: IndexArray | Sequence[int], n_neutral_labels: int,
+    labels_segmentation: IndexArray | Sequence[int],
+    n_neutral_labels: int,
 ) -> tuple[IndexArray, IndexArray, IntArray]:
     """Return sorted unique labels, left/right flip indices and the unique indices.
 
@@ -46,14 +47,20 @@ def get_flip_indices(
     # get position labels
     n_sided_labels = int((len(labels_segmentation) - n_neutral_labels) / 2)
     neutral_labels = labels_segmentation[:n_neutral_labels]
-    left = labels_segmentation[n_neutral_labels:n_neutral_labels + n_sided_labels]
+    left = labels_segmentation[n_neutral_labels : n_neutral_labels + n_sided_labels]
 
     # get correspondence between labels
-    lr_corresp = np.stack([labels_segmentation[n_neutral_labels:n_neutral_labels + n_sided_labels],
-                           labels_segmentation[n_neutral_labels + n_sided_labels:]])
+    lr_corresp = np.stack(
+        [
+            labels_segmentation[n_neutral_labels : n_neutral_labels + n_sided_labels],
+            labels_segmentation[n_neutral_labels + n_sided_labels :],
+        ]
+    )
     lr_corresp_unique, lr_corresp_indices = np.unique(lr_corresp[0, :], return_index=True)
     lr_corresp_unique = np.stack([lr_corresp_unique, lr_corresp[1, lr_corresp_indices]])
-    lr_corresp_unique = lr_corresp_unique[:, 1:] if not np.all(lr_corresp_unique[:, 0]) else lr_corresp_unique
+    lr_corresp_unique = (
+        lr_corresp_unique[:, 1:] if not np.all(lr_corresp_unique[:, 0]) else lr_corresp_unique
+    )
 
     # get unique labels
     labels_segmentation, unique_idx = np.unique(labels_segmentation, return_index=True)
@@ -70,15 +77,23 @@ def get_flip_indices(
         if labels_segmentation[i] in neutral_labels:
             flip_indices[i] = i
         elif labels_segmentation[i] in left:
-            flip_indices[i] = lr_indices[1, np.where(lr_corresp_unique[0, :] == labels_segmentation[i])].item()
+            flip_indices[i] = lr_indices[
+                1, np.where(lr_corresp_unique[0, :] == labels_segmentation[i])
+            ].item()
         else:
-            flip_indices[i] = lr_indices[0, np.where(lr_corresp_unique[1, :] == labels_segmentation[i])].item()
+            flip_indices[i] = lr_indices[
+                0, np.where(lr_corresp_unique[1, :] == labels_segmentation[i])
+            ].item()
 
     return labels_segmentation, flip_indices, unique_idx
 
 
 def csv_header(
-    labels: IndexArray, names: NameArray | None, *, skip_first: bool = True, last_first: bool = False
+    labels: IndexArray,
+    names: NameArray | None,
+    *,
+    skip_first: bool = True,
+    last_first: bool = False,
 ) -> list[str]:
     """Build CSV column headers in unique-label order."""
     labels, unique_idx = np.unique(labels, return_index=True)
@@ -96,7 +111,15 @@ def csv_header(
     return header
 
 
-def write_csv(path_csv: str, data: Sequence[object] | None, unique_file: bool, labels: IndexArray, names: NameArray | None, skip_first: bool=True, last_first: bool=False) -> None:
+def write_csv(
+    path_csv: str,
+    data: Sequence[object] | None,
+    unique_file: bool,
+    labels: IndexArray,
+    names: NameArray | None,
+    skip_first: bool = True,
+    last_first: bool = False,
+) -> None:
     """Write or append to a CSV with one column per label.
 
     With ``unique_file`` and ``data=None`` the file is created holding only a ``subject``
@@ -112,19 +135,19 @@ def write_csv(path_csv: str, data: Sequence[object] | None, unique_file: bool, l
     Path(path_csv).parent.mkdir(parents=True, exist_ok=True)
     header = csv_header(labels, names, skip_first=skip_first, last_first=last_first)
     if (not unique_file) & (data is None):
-        raise ValueError('data can only be None when initialising a unique volume file')
+        raise ValueError("data can only be None when initialising a unique volume file")
 
     # modify data
     if unique_file:
         if data is None:
-            type_open = 'w'
-            data = ['subject'] + header
+            type_open = "w"
+            data = ["subject", *header]
         else:
-            type_open = 'a'
+            type_open = "a"
         data = [data]
     else:
-        type_open = 'w'
-        header = [''] + header
+        type_open = "w"
+        header = ["", *header]
         data = [header, data]
 
     # write csv
