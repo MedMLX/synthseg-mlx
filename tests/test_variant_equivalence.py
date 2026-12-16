@@ -353,6 +353,33 @@ def test_runner_converts_meter_and_micron_headers_to_millimeters(
         assert written.header.get_xyzt_units()[0] == "mm"
 
 
+def test_runner_rejects_unreported_translation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy of the input cannot accompany a mask on a shifted voxel grid."""
+    fixture, model, weights, options = model_case(tmp_path, "fast")
+    reduced_runner(fixture, model, weights, monkeypatch)
+    preprocess = processing.preprocess
+
+    def shifted_preprocess(
+        *args: *tuple[RealArray, DoubleArray, RealArray], **kwargs: Unpack[PreprocessOptions]
+    ) -> tuple[RealArray, DoubleArray, RealArray, list[int], IndexArray, IndexArray | None]:
+        data, affine, zooms, shape, padding, crop = preprocess(*args, **kwargs)
+        shifted = affine.copy()
+        shifted[0, 3] += 0.0078125
+        return data, shifted, zooms, shape, padding, crop
+
+    monkeypatch.setattr(processing, "preprocess", shifted_preprocess)
+    image = tmp_path / "image.nii.gz"
+    affine = np.eye(4)
+    affine[0, 3] = 1024.0
+    nib.save(nib.Nifti1Image(fixture["runner_input"], affine), str(image))
+    with pytest.raises(ModelExecutionError, match="matching resampled image"):
+        medmlx.run(
+            image_path=image, weights_path=tmp_path, output_dir=tmp_path / "out", **options
+        )
+
+
 @pytest.mark.parametrize("failure", ["rename", "stale removal"])
 def test_publication_failure_restores_prior_outputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str

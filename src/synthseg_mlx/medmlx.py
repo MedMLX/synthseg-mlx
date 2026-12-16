@@ -41,6 +41,7 @@ import numpy as np
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
+from medmlx_core.geometry import same_grid
 from medmlx_core.outputs import Artifact, OutputLabel, artifact
 from medmlx_core.outputs import RunResult as _RunResult
 from medmlx_core.volumes import read_volume, write_volume
@@ -962,8 +963,8 @@ def _write_prediction(
         raise ModelExecutionError("SynthSeg wrote labels outside its declared parcellation")
 
     if not prepared.resampled:
-        if source.data.shape != mask.shape or not np.allclose(
-            source.affine, prepared.affine, atol=1e-4
+        if not same_grid(
+            source.data.shape, source.affine, mask.shape, prepared.affine, atol_mm=1e-4
         ):
             raise ModelExecutionError("SynthSeg did not write the matching resampled image")
         if int(source.header["xyzt_units"]) & 0x07 in (1, 3):
