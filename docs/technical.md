@@ -1,41 +1,73 @@
 # Technical notes
 
+These notes cover what the memory-saving changes in the runner do, how much
+they save and what they leave unchanged. The [README](../README.md) covers
+usage. Every change below keeps the label map and the volume and QC tables
+identical; sections give the exact comparisons.
+
+## Summary
+
+| Change | Effect | Output change |
+| :--- | :--- | :--- |
+| [GPU postprocessing](#gpu-postprocessing) | Process resident memory 16.0 → 7.6 GB (standard with parcellation), 9.1 → 7.6 GB (other variants) | Label maps identical; posteriors differ by at most 1.8e-7 |
+| [Staged QC network](#qc-network-staging) | QC stage peak 9.03 → 6.27 GB; whole-run peak 9.031 → 6.622 GB (standard, parcellation, M1 Max) | None |
+| [Level-by-level evaluation](#level-by-level-evaluation) | Peak 6.875 → 4.806 GB (standard, parcellation, cropped, M5 Max) | Bit-identical |
+| [Depth slabs](#depth-slabs-at-full-resolution) | Uncropped peak 9.840 → 7.764 GB on the M5 Max and 19.486 → 7.645 GB on the M1 Max | Bit-identical |
+
+## Measurement setup
+
+| Section | Mac | MLX | Input |
+| :--- | :--- | :--- | :--- |
+| GPU postprocessing | — | — | Real 1 mm T1-weighted brain MRI (192 × 256 × 256) |
+| QC network staging | M1 Max, 64 GB, macOS 27.2.1 | 0.32.4 | 160 × 192 × 192 crop of an acquired 1 mm T1 MRI |
+| Level-by-level evaluation | M5 Max | 0.32.5 | Public T1 MRI (1 × 1.33 × 1.33 mm, resampled to 1 mm) |
+| Depth slabs | M5 Max and M1 Max | 0.32.5 | Uncropped 192 × 256 × 256 T1 MRI at 1 mm |
+
+- **Data:** the T1 MRI is `sub-01_ses-mri_T1w` from
+  [OpenNeuro ds000117](https://openneuro.org/datasets/ds000117). The QC
+  network crop is voxel slices `16:176, 32:224, 32:224` of
+  `sub-01/ses-mri/anat/sub-01_ses-mri_T1w.nii.gz`.
+- **Weights:** released weights at revision
+  `b4fa99020571cd5921f2205834dd5028fa804046`, precision `source-fp32` unless a
+  row says otherwise.
+- **Peak MLX memory:** the MLX allocator peak in decimal GB, read after
+  evaluating the stage outputs. It includes tensors carried into the stage.
+- **Calls:** every row uses the public `run` path.
+
 ## GPU postprocessing
 
-The runner postprocesses the network outputs on the GPU (`synthseg_mlx.mlx_postprocess`)
-and keeps the posteriors on the device until the outputs are written. Volumes are
-accumulated in float64 for every variant. `postprocess_arrays` keeps the NumPy/SciPy
-path used by the equivalence tests.
+The runner postprocesses the network outputs on the GPU
+(`synthseg_mlx.mlx_postprocess`) and keeps the posteriors on the device until
+the outputs are written. Volumes accumulate in float64 for every variant.
+`postprocess_arrays` keeps the NumPy/SciPy path used by the equivalence tests.
 
-Checked on a real 1 mm T1-weighted brain MRI (192 x 256 x 256) with the released
-weights, against the previous host postprocessing: label maps were identical
-(0 differing voxels), the volume and QC tables were identical text, and posteriors
-differed by at most 1.8e-7, for the standard, robust and v1+fast variants. Peak
-resident memory of the process fell from 16.0 GB to 7.6 GB (standard with
-parcellation) and from 9.1 GB to 7.6 GB (other variants).
+Checked against the previous host postprocessing for the standard, robust and
+v1+fast variants:
 
-## Peak MLX memory on Apple M1 Max
+- **Label maps:** identical (0 differing voxels).
+- **Volume and QC tables:** identical text.
+- **Posteriors:** differ by at most 1.8e-7.
+- **Process resident memory:** 16.0 → 7.6 GB (standard with parcellation) and
+  9.1 → 7.6 GB (other variants).
 
-Measured against `f9e4678` (0.4.0) on an Apple M1 Max with 64 GB of unified
-memory, macOS 27.2.1 and MLX 0.32.4. The input was a 160 × 192 × 192 crop of an
-acquired 1 mm T1 MRI (`sub-01/ses-mri/anat/sub-01_ses-mri_T1w.nii.gz`,
-voxel slices `16:176, 32:224, 32:224`). Runs used `source-fp32` and the
-released weights at revision `b4fa99020571cd5921f2205834dd5028fa804046`.
-[OpenNeuro ds000117](https://openneuro.org/datasets/ds000117)
+## QC network staging
 
-At this shape, the baseline reached 9.03 GB on the M1 Max, 22% below the
-published 11.6 GB. The original scan identifier was unavailable. The peak
-occurred in the QC network, which scores a 224³ grid of segmentation class
-indices. Each full-resolution, 24-channel float32 activation takes 1.08 GB.
-The bounded predictor now evaluates the main convolution of the first QC
-block before the residual branch, then evaluates the pooled result before the
-lower-resolution blocks.
+Staging the QC network lowers the peak of the standard run with parcellation
+from 9.03 to 6.62 GB on the M1 Max, and the largest slowdown in any pair was
+3.43%. The baseline is `f9e4678` (0.4.0), which reached 9.03 GB at this shape,
+22% below the published 11.6 GB. The original scan identifier was unavailable.
 
-Stage profiling used separate synchronized intervals on the standard run with
-parcellation. Each interval reset the MLX peak counter and evaluated the stage
-outputs before reading it. Values are MLX allocator peaks in decimal GB,
-including tensors carried into each stage. Postprocessing cleanup and volume
-reductions execute in alternating slabs.
+The peak occurred in the QC network, which scores a 224³ grid of segmentation
+class indices. Each full-resolution, 24-channel float32 activation takes
+1.08 GB. The bounded predictor now evaluates the main convolution of the first
+QC block before the residual branch, then evaluates the pooled result before
+the lower-resolution blocks.
+
+### Peak by stage
+
+Standard run with parcellation. Each interval reset the MLX peak counter in a
+separate synchronized run. Postprocessing cleanup and volume reductions execute
+in alternating slabs.
 
 | Stage | 0.4.0 peak (GB) | Staged QC peak (GB) |
 | :--- | ---: | ---: |
@@ -48,19 +80,15 @@ reductions execute in alternating slabs.
 | Posterior cleanup and topology masks | 3.90 | 3.77 |
 | Volume accumulation | 4.04 | 4.04 |
 
-The parcellation U-Net set the peak after that change;
-[level-by-level evaluation](#level-by-level-evaluation) later lowered it. A second profile took
-every other slice of the acquired MRI to exercise resampling from 1 × 1 × 2 mm
-to 1 mm and ran with `crop=(160, 192, 192)`. Resampling used no MLX memory. Crop
-restoration and reorientation ran on the host, with 3.34 GB of MLX allocations
-still live from earlier stages in both versions. The restored 192 × 256 × 256
-mask and both tables matched exactly.
+After staging, the parcellation U-Net set the peak;
+[level-by-level evaluation](#level-by-level-evaluation) later lowered it.
 
-Each row uses three paired runs of the public `run` path in fresh processes
-with `save_posteriors=False`. It reports the maximum MLX peak through output
-writing and the median runner wall time. The last column is the median of
-the percentage changes in the individual pairs. The largest slowdown in
-any pair was 3.43%.
+### Peak and run time by variant
+
+Each row uses three paired runs in fresh processes with
+`save_posteriors=False`. Peak is the maximum MLX peak through output writing,
+wall time is the median runner time, and the last column is the median of the
+percentage changes in the individual pairs.
 
 | Variant | Parcellation | Peak before → after (GB) | Wall time before → after (s) | Median paired change |
 | :--- | :--- | ---: | ---: | ---: |
@@ -72,23 +100,31 @@ any pair was 3.43%.
 | v1+fast | No | 8.955 → 6.198 | 6.800 → 6.861 | +0.89% |
 
 For all six variant and parcellation combinations, the run with posterior
-export had zero differing mask voxels, byte-identical volume and QC CSVs,
-and bit-identical float32 posteriors.
+export had zero differing mask voxels, byte-identical volume and QC CSVs, and
+bit-identical float32 posteriors.
+
+### Resampled input
+
+A second profile took every other slice of the acquired MRI to exercise
+resampling from 1 × 1 × 2 mm to 1 mm and ran with `crop=(160, 192, 192)`.
+Resampling used no MLX memory. Crop restoration and reorientation ran on the
+host, with 3.34 GB of MLX allocations still live from earlier stages in both
+versions. The restored 192 × 256 × 256 mask and both tables matched exactly.
 
 ## Level-by-level evaluation
 
-The bounded predictor evaluates each U-Net encoder and decoder level before
-building the next, releases each skip tensor once it is concatenated, and turns
-the last feature map into label probabilities 16 depth slices at a time. Before
-this change only the full-resolution decoder entry was evaluated separately,
-and each network's full logits were live beside its full probabilities. The
+Evaluating each U-Net level separately lowers the peak by 1.9 to 5.5 GB across
+the rows below, and run time changes by at most about 6.4%. The bounded
+predictor evaluates each U-Net encoder and decoder level before building the
+next, releases each skip tensor once it is concatenated, and turns the last
+feature map into label probabilities 16 depth slices at a time. Before this
+change only the full-resolution decoder entry was evaluated separately, and
+each network's full logits were live beside its full probabilities. The
 operations are unchanged.
 
-Measured on an Apple M5 Max with MLX 0.32.5 on a public T1 MRI
-(1 × 1.33 × 1.33 mm, resampled to 1 mm), with `crop=(160, 192, 192)` unless
-noted and `save_posteriors=True`. Each row is the larger MLX allocator peak of
-two runs of the public `run` path in one process, and the wall time of the
-second run.
+Rows use `crop=(160, 192, 192)` unless noted and `save_posteriors=True`. Each
+row is the larger MLX allocator peak of two runs in one process, and the wall
+time of the second run.
 
 | Variant | Precision | Peak before → after (GB) | Wall time before → after (s) |
 | :--- | :--- | ---: | ---: |
@@ -107,30 +143,31 @@ now sets the peak.
 
 ## Depth slabs at full resolution
 
-The bounded predictor computes the two full-resolution U-Net levels, the first
-encoder level and the last decoder level, 16 depth slices at a time, and writes
-each network's label probabilities into one array 8 slices at a time. A slab is
-convolved together with the neighboring slices its two stacked convolutions
-read (two on each side for 3 × 3 × 3 kernels, four for the 5 × 5 × 5 denoiser),
-and only the slab's own slices are kept. Every voxel therefore receives the
-same inputs as in the whole-volume convolution. The 72-channel concatenation
-entering the last decoder level is built one slab at a time, and the
-probability slabs no longer sit beside their concatenated copy.
+Depth slabs lower the uncropped peak on both Macs without changing the output.
+The bounded predictor computes the two full-resolution U-Net levels (the first
+encoder level and the last decoder level) 16 depth slices at a time, and writes
+each network's label probabilities into one array 8 slices at a time.
 
-`mx.slice_update` reuses the output buffer only while nothing else refers to
-it. After `mx.eval` returns, the completion handler of the last command buffer
-can still hold a reference, and an update encoded in that window copies the
-whole array. In a loop writing 8-slice slabs into a 3.47 GB array, 42 of 240
-updates copied it on an Apple M1 Max and 1 of 144 on an Apple M5 Max. The
-predictor calls `mx.synchronize` after each slab; with it, none of 840 updates
-on the M1 Max or 504 on the M5 Max copied.
+- **Halo:** a slab is convolved together with the neighboring slices its two
+  stacked convolutions read (two on each side for 3 × 3 × 3 kernels, four for
+  the 5 × 5 × 5 denoiser), and only the slab's own slices are kept. Every voxel
+  receives the same inputs as in the whole-volume convolution.
+- **Concatenation:** the 72-channel concatenation entering the last decoder
+  level is built one slab at a time, and the probability slabs no longer sit
+  beside their concatenated copy.
+- **Cost:** each slab recomputes its neighboring slices, a quarter more
+  convolution work at the two full-resolution levels.
+- **Synchronization:** `mx.slice_update` reuses the output buffer only while
+  nothing else refers to it. After `mx.eval` returns, the completion handler of
+  the last command buffer can still hold a reference, and an update encoded in
+  that window copies the whole array. In a loop writing 8-slice slabs into a
+  3.47 GB array, 42 of 240 updates copied it on an M1 Max and 1 of 144 on an
+  M5 Max. The predictor calls `mx.synchronize` after each slab; with it, none of
+  840 updates on the M1 Max or 504 on the M5 Max copied.
 
-The default run does not crop. The measurements below use the uncropped
-192 × 256 × 256 T1 MRI at 1 mm from
-[OpenNeuro ds000117](https://openneuro.org/datasets/ds000117)
-(`sub-01_ses-mri_T1w`) in `source-fp32` with MLX 0.32.5. Each row is one call
-of the public `run` path in a fresh process with a Metal trace attached. The
-peak is the MLX allocator peak through output writing.
+The default run does not crop. Measurements use the uncropped scan in
+`source-fp32`. Each row is one call in a fresh process with a Metal trace
+attached, and the peak is the MLX allocator peak through output writing.
 
 | Mac | Run | Peak before → after (GB) | Network stage before → after (s) |
 | :--- | :--- | ---: | ---: |
@@ -145,8 +182,8 @@ The M1 Max lacks the M5 convolution kernels and runs the multi-channel
 now sets the peak of the uncropped run on both Macs; the network stage alone
 peaked at 7.351 GB on the M5 Max and 7.275 GB on the M1 Max.
 
-Six alternating fresh-process rounds without tracing timed the network stage
-of the standard run with parcellation on the uncropped scan and recorded the
+Timing without tracing: six alternating fresh-process rounds of the network
+stage of the standard run with parcellation on the uncropped scan, with the
 process memory footprint above its level after model load.
 
 | Mac | Warm call before → after (s) | Ratio (97% interval) | Footprint before → after (MB) |
@@ -154,13 +191,16 @@ process memory footprint above its level after model load.
 | M5 Max | 4.39 → 3.97 | 0.89 to 0.91 | 10,804 → 7,651 |
 | M1 Max | 10.23 → 10.84 | 1.06 | 19,017 → 7,299 |
 
-Each slab recomputes its neighboring slices, a quarter more convolution work at
-the two full-resolution levels.
+### Equivalence
 
 Segmentation posteriors, parcellation posteriors and QC scores were
-bit-identical to the previous predictor for the standard variant on the whole
-scan in `source-fp32` and `fast-fp16`, and on the 160 × 192 × 192 crop for the
-standard variant in `source-fp32` and `compensated-fp32` and for the fast,
-robust and v1 variants. On the M5 Max this held with the M5 convolution kernels
-enabled and disabled. On the M1 Max the SHA-256 digests of the three outputs
-matched in all seven configurations.
+bit-identical to the previous predictor in these cases:
+
+- the standard variant on the whole scan in `source-fp32` and `fast-fp16`;
+- the standard variant on the 160 × 192 × 192 crop in `source-fp32` and
+  `compensated-fp32`;
+- the fast, robust and v1 variants on the crop.
+
+On the M5 Max this held with the M5 convolution kernels enabled and disabled.
+On the M1 Max the SHA-256 digests of the three outputs matched in all seven
+configurations.
