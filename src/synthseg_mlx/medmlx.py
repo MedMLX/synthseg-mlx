@@ -236,20 +236,25 @@ def estimate_peak_bytes(
     extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
     if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
         return None
-    # The full encoder works on the padded volume. Cropping precedes padding,
-    # and a requested crop also sets the minimum padded size on that axis.
-    raw = arguments.get("crop")
-    crop = _validate_crop(cast(int | Sequence[int] | None, raw))
-    if crop is None:
-        sizes = [max(_MIN_PAD, math.ceil(x)) for x in extent]
-    else:
-        sizes = [crop] if isinstance(crop, int) else crop
-        if len(sizes) == 1:
-            sizes = sizes * 3
-    padded = math.prod(((n + 31) // 32) * 32 for n in sizes)
-    # The checkpoint stays resident even on small crops.
-    reference = 192 * 256 * 256
-    return 424_000_000 + math.ceil(7_376_000_000 * padded / reference)
+    from synthseg_mlx.processing import network_padded_shape
+
+    crop = _validate_crop(cast(int | Sequence[int] | None, arguments.get("crop")))
+    padded = math.prod(network_padded_shape(
+        shape, spacing, crop=crop, min_pad=crop if crop is not None else _MIN_PAD,
+    ))
+    # Standard FP32 parcellation, decimal bytes (docs/technical.md). Use the
+    # larger recorded Mac peak for an unknown device. Beyond the largest grid
+    # retain the original full-volume slope rather than extrapolating a plateau.
+    anchor = 160 * 192 * 192
+    full = 192 * 256 * 256
+    baseline = 424_000_000
+    measured = 4_672_000_000 if device.get("device_name") == "Apple M5 Max" else 6_275_000_000
+    if padded <= anchor:
+        return baseline + math.ceil((measured - baseline) * padded / anchor)
+    full_peak = 7_800_000_000
+    if padded < full:
+        return measured + math.ceil((full_peak - measured) * (padded - anchor) / (full - anchor))
+    return baseline + math.ceil((full_peak - baseline) * padded / full)
 
 
 def validate_arguments(
@@ -375,7 +380,7 @@ def run(
         image,
         source,
         paths,
-        models_dir,
+        weights_revision(models_dir),
         lambda labels: _load_model(models_dir, labels, variant, parc=parc, precision=precision),
         ct=ct,
         variant=variant,
@@ -410,6 +415,7 @@ class LoadedSynthSeg:
         _require_weight_files(self._models_dir, self._variant, parc=parc)
         self._parc = parc
         self._precision: Precision = precision
+        self._revision = weights_revision(self._models_dir)
         self._network: SynthSegModel | None = _load_model(
             self._models_dir,
             select_labels(self._variant, parc=parc),
@@ -447,7 +453,7 @@ class LoadedSynthSeg:
                 image,
                 source,
                 paths,
-                self._models_dir,
+                self._revision,
                 lambda _labels: network,
                 ct=ct,
                 variant=self._variant,
@@ -550,7 +556,7 @@ def _segment(
     image: Path,
     source: Volume[StoredScalar],
     paths: dict[str, Path],
-    models_dir: Path,
+    revision: str | None,
     load: Callable[[LabelSelection], SynthSegModel],
     *,
     ct: bool,
@@ -592,7 +598,7 @@ def _segment(
         )
     cast(dict[str, object], details).update(
         ct=ct, runtime=runtime, duration_seconds=round(time.perf_counter() - started, 3),
-        weights_revision=weights_revision(models_dir)
+        weights_revision=revision,
     )
     cast(dict[str, object], details).update(
         variant=variant.value,

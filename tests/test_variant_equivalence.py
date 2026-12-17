@@ -494,11 +494,16 @@ def test_loaded_model_matches_upstream_runner_across_images(
     nib.save(
         nib.Nifti1Image(fixture["ct_runner_input"], fixture["ct_runner_input_affine"]), str(ct)
     )
+    marker = tmp_path / ".medmlx-revision"
+    marker.write_text("a" * 40)
     with medmlx.load_model(weights_path=tmp_path, **options) as loaded:
-        assert_runner_files(loaded.run(image_path=mri, output_dir=tmp_path / "mri"), fixture)
-        assert_runner_files(
-            loaded.run(image_path=ct, output_dir=tmp_path / "ct", ct=True), fixture, ct=True
-        )
+        first = loaded.run(image_path=mri, output_dir=tmp_path / "mri")
+        assert_runner_files(first, fixture)
+        marker.write_text("b" * 40)
+        second = loaded.run(image_path=ct, output_dir=tmp_path / "ct", ct=True)
+        assert_runner_files(second, fixture, ct=True)
+        assert first["details"]["weights_revision"] == "a" * 40
+        assert second["details"]["weights_revision"] == "a" * 40
     with pytest.raises(RuntimeError, match="closed"):
         loaded.run(image_path=mri, output_dir=tmp_path / "again")
 

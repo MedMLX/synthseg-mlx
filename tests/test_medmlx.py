@@ -60,3 +60,23 @@ def test_run_rejects_arguments_before_downloading_weights(
         (output / "mask.nii.gz").write_bytes(b"previous")
     with pytest.raises(InvalidInputError):
         medmlx.run(**cast(RunArguments, arguments))
+
+
+def test_peak_respects_resampling_tolerance_and_measured_crops() -> None:
+    def peak(side: int, mm: float) -> int:
+        result = medmlx.estimate_peak_bytes(
+            arguments={}, device={},
+            images=[{"parameter": "image_path", "shape": [side] * 3, "spacing_mm": [mm] * 3}],
+        )
+        assert result is not None
+        return result
+
+    assert peak(128, 0.96) < peak(129, 0.96) == peak(160, 1.0) < peak(161, 1.0)
+    assert peak(129, 0.90) == peak(128, 1.0)
+    for device, measured in [("Apple M5 Max", 4_672_000_000), ("Apple M1 Max", 6_275_000_000),
+                             ("unknown", 6_275_000_000)]:
+        estimate = medmlx.estimate_peak_bytes(
+            arguments={"crop": [160, 192, 192]}, device={"device_name": device},
+            images=[{"parameter": "image_path", "shape": [256] * 3, "spacing_mm": [1.0] * 3}],
+        )
+        assert estimate is not None and estimate >= measured
