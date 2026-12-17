@@ -10,10 +10,11 @@ the volume is in RAS order.
 from __future__ import annotations
 
 import gzip
+import math
 import os
 import shutil
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
     from synthseg_mlx.mlx_model import SynthSegModel
 
 import numpy as np
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.geometry import same_grid
@@ -64,6 +65,8 @@ MODEL: ModelDeclaration = {
         {"images": {"image_path": {"modality": "CT", "units": "HU"}}, "arguments": {"ct": True}},
     ],
     "run": "synthseg_mlx.medmlx:run",
+    "validate_arguments": "synthseg_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "synthseg_mlx.medmlx:estimate_peak_bytes",
     "cohort": "synthseg_mlx.medmlx:load_model",
     # Measured MLX peak for an uncropped 192x256x256 T1 MRI with parcellation, the
     # default `run` path; larger inputs need more and `crop` lowers it.
@@ -218,6 +221,44 @@ class _PreparedImage:
 def _move_from(staged: Path) -> Callable[[Path], None]:
     """Return a ``publish`` writer that moves an already checked file into place."""
     return lambda target: os.replace(staged, target)
+
+
+def estimate_peak_bytes(
+    *, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+) -> int | None:
+    """Scale the measured parcellation peak by padded 1 mm network volume."""
+    if len(images) != 1 or arguments.get("weights_path") is not None:
+        return None
+    shape, spacing = images[0]["shape"], images[0]["spacing_mm"]
+    if len(shape) != 3 or not spacing or len(spacing) != 3:
+        return None
+    extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
+    if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+        return None
+    # The full encoder works on the padded volume. Cropping precedes padding,
+    # and a requested crop also sets the minimum padded size on that axis.
+    raw = arguments.get("crop")
+    crop = _validate_crop(cast(int | Sequence[int] | None, raw))
+    if crop is None:
+        sizes = [max(_MIN_PAD, math.ceil(x)) for x in extent]
+    else:
+        sizes = [crop] if isinstance(crop, int) else crop
+        if len(sizes) == 1:
+            sizes = sizes * 3
+    padded = math.prod(((n + 31) // 32) * 32 for n in sizes)
+    # The checkpoint stays resident even on small crops.
+    reference = 192 * 256 * 256
+    return 424_000_000 + math.ceil(7_376_000_000 * padded / reference)
+
+
+def validate_arguments(
+    *, robust: bool, fast: bool, v1: bool, parc: bool, precision: Precision,
+    crop: int | Sequence[int] | None, **_: object,
+) -> None:
+    """Validate network selection, precision and crop dimensions without file I/O."""
+    _check_variant(robust=robust, fast=fast, v1=v1, parc=parc, precision=precision)
+    _validate_crop(crop)
 
 
 def run(
