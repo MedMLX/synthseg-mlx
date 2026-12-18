@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from synthseg_mlx.mlx_model import SynthSegModel
 
 import numpy as np
-from medmlx_core.declarations import EstimateImage, ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.geometry import same_grid
@@ -230,17 +230,15 @@ def estimate_peak_bytes(
     """Scale the measured parcellation peak by padded 1 mm network volume."""
     if len(images) != 1 or arguments.get("weights_path") is not None:
         return None
-    shape, spacing = images[0]["shape"], images[0]["spacing_mm"]
-    if len(shape) != 3 or not spacing or len(spacing) != 3:
-        return None
-    extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
-    if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+    image = images[0]
+    spacing = image["spacing_mm"]
+    if spacing is None or physical_extent_mm(image) is None:
         return None
     from synthseg_mlx.processing import network_padded_shape
 
     crop = _validate_crop(cast(int | Sequence[int] | None, arguments.get("crop")))
     padded = math.prod(network_padded_shape(
-        shape, spacing, crop=crop, min_pad=crop if crop is not None else _MIN_PAD,
+        image["shape"], spacing, crop=crop, min_pad=crop if crop is not None else _MIN_PAD,
     ))
     # Standard FP32 parcellation, decimal bytes (docs/technical.md). Use the
     # larger recorded Mac peak for an unknown device. Beyond the largest grid
