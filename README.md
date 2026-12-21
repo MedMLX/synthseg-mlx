@@ -16,7 +16,7 @@ Segment brain MRI or CT scans and measure regional volumes.
 
 <sub>SynthSeg output on a synthetic T1-weighted brain image generated with NVIDIA NV-Generate-MR-Brain (seed 0). The generator's model weights retain their publisher terms.</sub>
 
-[Model guide](https://medmlx.org/models/synthseg-mlx/) · [Weights](https://huggingface.co/MedMLX/synthseg-mlx) · [Original model](https://github.com/BBillot/SynthSeg)
+[Model guide](https://medmlx.org/models/synthseg-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/synthseg-mlx) · [Original model](https://github.com/BBillot/SynthSeg)
 
 </div>
 
