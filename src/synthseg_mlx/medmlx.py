@@ -748,7 +748,7 @@ def _execute(
 
     mlxc = import_mlx()
     from synthseg_mlx.mlx_engine import prepare_network_input
-    from synthseg_mlx.mlx_model import PREDICT_CACHE_LIMIT, PROBABILITY_SLAB
+    from synthseg_mlx.mlx_model import PROBABILITY_SLAB, apply_predict_cache_limit
     from synthseg_mlx.mlx_postprocess import (
         apply_parcellation_slab,
         finalize_postprocess,
@@ -765,7 +765,7 @@ def _execute(
     model_load_seconds = time.perf_counter() - loaded_started
     _write_tables(paths, labels, variant)
     posteriors_path = paths["posteriors"] if save_posteriors else None
-    previous_cache_limit = mlxc.set_cache_limit(PREDICT_CACHE_LIMIT)
+    previous_cache_limit = apply_predict_cache_limit(mlxc)
     try:
         network_started = time.perf_counter()
         image_arr = prepare_network_input(prepared.network_input)
@@ -842,7 +842,8 @@ def _execute(
         )
         postprocessing_seconds += time.perf_counter() - final_started
     finally:
-        mlxc.set_cache_limit(previous_cache_limit)
+        if previous_cache_limit is not None:
+            mlxc.set_cache_limit(previous_cache_limit)
     peak_memory_bytes = mlxc.get_peak_memory()
     runtime: RuntimeFacts = {
         "backend": "mlx",

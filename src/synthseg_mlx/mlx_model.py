@@ -7,6 +7,7 @@ MLX ``Conv3d`` consumes NDHWC tensors and safetensors weights in
 from __future__ import annotations
 
 import math
+import os
 from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
 
 import mlx.core as _mlxc
 import numpy as np
-from medmlx_core.errors import AssetNotReadyError, ModelExecutionError
+from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.nax_conv import (
     NAX_MMA_HEADER,
     PackedWeightCache,
@@ -31,7 +32,7 @@ from medmlx_core.nax_conv import (
     nax_conv3d,
     nax_conv3d_beneficial,
 )
-from medmlx_core.runtime import import_mlx, supports_pre_nax_simdgroup_conv
+from medmlx_core.runtime import CACHE_LIMIT_VARIABLE, import_mlx, supports_pre_nax_simdgroup_conv
 from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_conv3d_eligible
 from medmlx_core.typing import ArrayLayer, MetalKernel, MlxRuntime, NeuralRuntime
 from medmlx_core.weights import load_tensors
@@ -84,8 +85,41 @@ def _defer(value: NativeArray) -> NativeArray:
     return value
 
 
-_PREDICT_CACHE_LIMIT = 512 << 20
-PREDICT_CACHE_LIMIT = _PREDICT_CACHE_LIMIT
+# Measured default: with the memory limit as the cache limit, the free-buffer cache passed
+# 24 GB on one input; 512 MiB kept the live peak unchanged (see ``predict_bounded``).
+# MEDMLX_MLX_CACHE_LIMIT_MB replaces it.
+PREDICT_CACHE_LIMIT = 512 << 20
+
+
+def predict_cache_limit() -> int | None:
+    """Return the prediction cache cap in bytes, or None when the environment turns it off."""
+    raw = os.environ.get(CACHE_LIMIT_VARIABLE)
+    if raw is None or not raw.strip():
+        return PREDICT_CACHE_LIMIT
+    text = raw.strip().casefold()
+    if text in {"off", "unlimited", "none"}:
+        return None
+    if not (text.isascii() and text.isdigit()):
+        raise InvalidInputError(
+            f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
+            f"'unlimited'; got {raw!r}"
+        )
+    return int(text) << 20
+
+
+def apply_predict_cache_limit(mx: MlxRuntime) -> int | None:
+    """Cap the MLX free-buffer cache, never raising a stricter limit already set.
+
+    Returns the limit to restore with ``mx.set_cache_limit``, or None when the
+    environment left the limit alone.
+    """
+    cap = predict_cache_limit()
+    if cap is None:
+        return None
+    previous = mx.set_cache_limit(cap)
+    if previous < cap:
+        mx.set_cache_limit(previous)
+    return previous
 # Depth slices turned into label probabilities per evaluation by the bounded predictor.
 _PROBABILITY_SLAB = 8
 PROBABILITY_SLAB = _PROBABILITY_SLAB
@@ -1890,7 +1924,8 @@ class SynthSegModel(nn.Module):
         Each slab is convolved with the neighboring slices it reads, so results
         are bitwise identical to evaluating ``__call__``.
 
-        MLX's free-buffer cache is capped at 512 MiB while predicting and the caller's
+        MLX's free-buffer cache is capped at 512 MiB (or ``MEDMLX_MLX_CACHE_LIMIT_MB``)
+        while predicting, a stricter caller limit is kept, and the caller's
         limit is restored afterwards. Staged evaluation frees buffers of many
         sizes that are rarely reused, and the default limit (the memory limit)
         let the cache grow past the working set: on the same input the cache
@@ -1898,13 +1933,14 @@ class SynthSegModel(nn.Module):
         live peak unchanged and held less cached memory.
         """
 
-        previous = mx.set_cache_limit(_PREDICT_CACHE_LIMIT)
+        previous = apply_predict_cache_limit(mx)
         try:
             outputs = self._forward(image, bounded=True)
             mx.eval(*(value for value in outputs if value is not None))
             return outputs
         finally:
-            mx.set_cache_limit(previous)
+            if previous is not None:
+                mx.set_cache_limit(previous)
 
     def _blur_slabbed(self, x: NativeArray, *, parcellation: bool = False) -> NativeArray:
         """Depth-slabbed counterpart of ``blur`` matching border zero-padding bitwise."""
