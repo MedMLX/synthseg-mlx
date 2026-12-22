@@ -1,7 +1,7 @@
 """Read TensorFlow recordings and reconstruct their small native MLX weights."""
 
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
@@ -10,7 +10,12 @@ import numpy as np
 from medmlx_core.typing import MlxRuntime
 from recording_types import Recording
 
-from synthseg_mlx._typing import DoubleArray, IntArray, RealArray
+from synthseg_mlx._typing import DoubleArray, IndexArray, IntArray, LabelArray, RealArray
+from synthseg_mlx.mlx_postprocess import (
+    apply_parcellation_slab,
+    finalize_postprocess,
+    postprocess_segmentation,
+)
 
 
 class SafeTensorWriter(Protocol):
@@ -20,6 +25,39 @@ class SafeTensorWriter(Protocol):
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "variants"
+
+
+def postprocess_gpu(
+    segmentation: mx.array,
+    parcellation: mx.array | None,
+    shape: Sequence[int],
+    pad_idx: IndexArray,
+    crop_idx: IndexArray | None,
+    labels_segmentation: IndexArray,
+    labels_parcellation: IndexArray,
+    aff: DoubleArray,
+    im_res: RealArray,
+    *,
+    fast: bool,
+    topology_classes: IndexArray | None,
+    v1: bool,
+    return_posteriors: bool = True,
+) -> tuple[LabelArray, RealArray | None, RealArray]:
+    """Run the runner's postprocessing stages on given network posteriors."""
+    state = postprocess_segmentation(
+        segmentation, shape=shape, pad_idx=pad_idx, labels_segmentation=labels_segmentation,
+        topology_classes=topology_classes, fast=fast, return_posteriors=return_posteriors,
+    )
+    if parcellation is not None:
+        parc_labels = mx.array(labels_parcellation.astype(np.int32))
+        for z0 in range(0, state.size[0], state.rows):
+            z1 = min(z0 + state.rows, state.size[0])
+            slab = parcellation[:, state.low[0] + z0 : state.low[0] + z1]
+            apply_parcellation_slab(state, z0, z1, slab, parc_labels)
+    return finalize_postprocess(
+        state, shape=shape, crop_idx=crop_idx, labels_segmentation=labels_segmentation,
+        aff=aff, im_res=im_res, v1=v1,
+    )
 
 
 def load_recording(path: Path) -> Recording:

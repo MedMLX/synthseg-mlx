@@ -16,6 +16,7 @@ from hypothesis import strategies as st
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.typing import MlxRuntime
 from test_variant_equivalence import model_case, reduced_runner
+from variant_fixtures import postprocess_gpu
 
 from synthseg_mlx import (
     QCNet,
@@ -28,7 +29,6 @@ from synthseg_mlx import (
 from synthseg_mlx._lab2im import edit_volumes, utils
 from synthseg_mlx._typing import DoubleArray, FloatArray, NiftiApi
 from synthseg_mlx.mlx_model import NaxConv5x5x5, UNet
-from synthseg_mlx.mlx_postprocess import postprocess_mlx
 
 nib = cast(NiftiApi, nib_runtime)
 mlxc = cast(MlxRuntime, mx)
@@ -300,7 +300,7 @@ def test_postprocess_return_posteriors_false_and_accumulation_dtype(
         )
         np.testing.assert_array_equal(arr_vols, vol_t)
 
-    mask_g, post_g, vol_g = postprocess_mlx(
+    mask_g, post_g, vol_g = postprocess_gpu(
         mx.array(seg), mx.array(parc), shape, pad_idx, crop_idx, seg_labels, parc_labels,
         aff, res, fast=fast, topology_classes=topo, v1=False, return_posteriors=True,
     )
