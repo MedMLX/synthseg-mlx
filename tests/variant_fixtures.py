@@ -60,6 +60,18 @@ def postprocess_gpu(
     )
 
 
+def real_reference(filename: str) -> Path:
+    """Locate a local recording, or name the commands that make it."""
+    default = Path(__file__).resolve().parents[1] / "work/real-reference"
+    path = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default))) / filename
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"{path} is missing. Record it with scripts/record_preprocessing_reference.py and "
+            "scripts/record_variant_reference.py (tests/README.md)"
+        )
+    return path
+
+
 def load_recording(path: Path) -> Recording:
     """Load one recorded fixture archive without pickle."""
     with np.load(path, allow_pickle=False) as payload:
@@ -67,11 +79,8 @@ def load_recording(path: Path) -> Recording:
     if (path.parent.name == "processing" and path.stem.startswith("preprocess_")) or (
         path.parent.name == "variants"
     ):
-        default = Path(__file__).resolve().parents[1] / "work/real-reference"
-        directory = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default)))
-        if path.parent.name == "variants":
-            directory /= "variants"
-        with np.load(directory / path.name, allow_pickle=False) as payload:
+        name = f"variants/{path.name}" if path.parent.name == "variants" else path.name
+        with np.load(real_reference(name), allow_pickle=False) as payload:
             fixture.update(dict(payload))
     assert fixture["reference_host"].item() == "darwin-arm64"
     assert fixture["synthseg_commit"].item() == "2a2aa3bbfccb83f8253a51ca8b329b9938a2646d"
@@ -84,11 +93,9 @@ def load_variant(name: str) -> Recording:
 
 
 def load_standard_volume_reference(kind: Literal["graph", "runner"] = "graph") -> DoubleArray:
-    """Read original-fork float64 reporting of real CT TF probabilities."""
-    default = Path(__file__).resolve().parents[1] / "work/real-reference"
-    directory = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default)))
-    with np.load(directory / "standard_reporting.npz", allow_pickle=False) as reference:
-        assert reference["source_revision"].item() == "d6a64db19ec7b8b71c64edd59e7e485e0235c26c"
+    """Read upstream volumes of the TensorFlow outputs, accumulated in float64."""
+    with np.load(real_reference("standard_reporting.npz"), allow_pickle=False) as reference:
+        assert reference["source_revision"].item() == "2a2aa3bbfccb83f8253a51ca8b329b9938a2646d"
         return cast(DoubleArray, reference[f"{kind}_volumes"])
 
 
