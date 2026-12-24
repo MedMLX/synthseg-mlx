@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from synthseg_mlx.processing import preprocess as preprocess
     from synthseg_mlx.variants import SynthSegVariant as SynthSegVariant
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 _EXPORTS = {
     "BatchNorm3d": "synthseg_mlx.mlx_model",
