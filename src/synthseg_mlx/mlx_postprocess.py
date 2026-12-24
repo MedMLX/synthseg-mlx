@@ -270,7 +270,13 @@ def postprocess_segmentation(
     fast: bool,
     return_posteriors: bool = False,
 ) -> _SegPostprocessState:
-    """Run segmentation mask extraction, topology cleanup, and per-slab normalization."""
+    """Run segmentation mask extraction, topology cleanup, and per-slab normalization.
+
+    Only the 3D brain and topological-class masks span the whole grid, so
+    connectivity matches the reference. Per-channel work runs in slabs of about
+    ``_SLAB_VOXELS`` voxels along the first axis, which bounds the device memory
+    added to the network outputs to a few slab-sized copies.
+    """
     del shape  # Reserved for caller symmetry with crop pasting in finalize_postprocess.
     mlxc = _mx()
     seg = mlxc.squeeze(post_patch_seg)
@@ -351,15 +357,12 @@ def apply_parcellation_slab(
     """Apply cortical parcellation posteriors for cropped depth range ``[z0, z1)``."""
     mlxc = _mx()
     eval_ = mlxc.eval
-    if parc_slab.ndim == 5:
-        parcels = parc_slab[
-            0,
-            :,
-            state.low[1] : state.low[1] + state.size[1],
-            state.low[2] : state.low[2] + state.size[2],
-        ].astype(mlxc.float32)
-    else:
-        parcels = parc_slab.astype(mlxc.float32)
+    parcels = parc_slab[
+        0,
+        :,
+        state.low[1] : state.low[1] + state.size[1],
+        state.low[2] : state.low[2] + state.size[2],
+    ].astype(mlxc.float32)
     # Keep both 69-channel buffers in the 512 MiB prediction cache and
     # split on whole volume blocks so all partial sums retain their order.
     labels = state.labels[z0:z1].reshape(-1)
@@ -420,61 +423,4 @@ def finalize_postprocess(
         label_map,
         cast(RealArray | None, posteriors),
         report_volumes(total(state.seg_sums), volumes_parc, labels_segmentation, im_res, v1),
-    )
-
-
-def postprocess_mlx(
-    post_patch_seg: mx.array,
-    post_patch_parc: mx.array | None,
-    shape: Sequence[int],
-    pad_idx: IndexArray,
-    crop_idx: IndexArray | None,
-    labels_segmentation: IndexArray,
-    labels_parcellation: IndexArray,
-    aff: DoubleArray,
-    im_res: RealArray,
-    fast: bool,
-    topology_classes: IndexArray | None,
-    v1: bool,
-    return_posteriors: bool = True,
-) -> tuple[LabelArray, RealArray | None, RealArray]:
-    """GPU ``processing.postprocess``: same arguments (MLX posteriors) and outputs.
-
-    Returns host arrays: the int32 label map, float32 posteriors (when
-    ``return_posteriors``) and the rounded mm^3 volume row, computed in float64 for
-    every variant, so there is no ``volume_dtype`` option.
-
-    Only the 3D brain and topological-class masks span the whole grid, so
-    connectivity matches the reference. Per-channel work runs in slabs of about
-    ``_SLAB_VOXELS`` voxels along the first axis, which bounds the device memory
-    added to the network outputs to a few slab-sized copies.
-    """
-    mlxc = _mx()
-    state = postprocess_segmentation(
-        post_patch_seg,
-        shape=shape,
-        pad_idx=pad_idx,
-        labels_segmentation=labels_segmentation,
-        topology_classes=topology_classes,
-        fast=fast,
-        return_posteriors=return_posteriors,
-    )
-    parc = None if post_patch_parc is None else mlxc.squeeze(post_patch_parc)
-    if parc is not None:
-        parc_labels = mlxc.array(labels_parcellation.astype(np.int32))
-        for z0, z1 in _slabs(state.size[0], state.rows):
-            window = (
-                slice(state.low[0] + z0, state.low[0] + z1),
-                slice(state.low[1], state.low[1] + state.size[1]),
-                slice(state.low[2], state.low[2] + state.size[2]),
-            )
-            apply_parcellation_slab(state, z0, z1, parc[window], parc_labels)
-    return finalize_postprocess(
-        state,
-        shape=shape,
-        crop_idx=crop_idx,
-        labels_segmentation=labels_segmentation,
-        aff=aff,
-        im_res=im_res,
-        v1=v1,
     )

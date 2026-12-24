@@ -16,6 +16,7 @@ License.
 from __future__ import annotations
 
 # Extracted subset; imports and package boundaries adapted for synthseg-mlx.
+import math
 import warnings
 from collections.abc import Callable, Sequence
 from typing import cast
@@ -36,14 +37,85 @@ from synthseg_mlx._typing import (
     Size,
 )
 
+# Default resampling target (mm), tolerance (mm) and U-Net depth shared by
+# preprocessing and peak-memory estimation.
+DEFAULT_TARGET_RES = 1.0
+RESAMPLE_TOLERANCE_MM = 0.05
+DEFAULT_N_LEVELS = 5
+
+
+def needs_resampling(image_resolution: RealArray, target_res: RealArray) -> bool:
+    """Return whether any axis differs from ``target_res`` by more than 0.05 mm."""
+    return bool(
+        np.any(
+            (image_resolution > target_res + RESAMPLE_TOLERANCE_MM)
+            | (image_resolution < target_res - RESAMPLE_TOLERANCE_MM)
+        )
+    )
+
+
+def crop_shape_for_levels(
+    crop: Size, *, n_dims: int = 3, n_levels: int = DEFAULT_N_LEVELS
+) -> list[int]:
+    """Return per-axis crop sizes rounded up to multiples of ``2 ** n_levels``."""
+    sizes = utils.reformat_to_list(crop, length=n_dims, dtype="int")
+    multiple = 2**n_levels
+    return [utils.find_closest_number_divisible_by_m(s, multiple, "higher") for s in sizes]
+
+
+def padded_shape_for_levels(
+    input_shape: Sequence[int],
+    min_pad: Size | None,
+    *,
+    n_dims: int = 3,
+    n_levels: int = DEFAULT_N_LEVELS,
+) -> list[int]:
+    """Return per-axis padded sizes rounded up to ``2 ** n_levels`` and at least ``min_pad``."""
+    multiple = 2**n_levels
+    pad_shape = [
+        utils.find_closest_number_divisible_by_m(s, multiple, "higher") for s in input_shape
+    ]
+    if min_pad is None:
+        return pad_shape
+    minimum = utils.reformat_to_list(min_pad, length=n_dims, dtype="int")
+    minimum = [utils.find_closest_number_divisible_by_m(s, multiple, "higher") for s in minimum]
+    return [max(size, floor) for size, floor in zip(pad_shape, minimum, strict=True)]
+
+
+def network_padded_shape(
+    shape: Sequence[int],
+    spacing_mm: Sequence[float],
+    *,
+    crop: Size | None = None,
+    min_pad: Size | None = None,
+    target_res: float = DEFAULT_TARGET_RES,
+    n_levels: int = DEFAULT_N_LEVELS,
+) -> list[int]:
+    """Compute the padded network grid using ``preprocess``'s resampling, crop and pad rules."""
+    n_dims = len(shape)
+    res = np.array(spacing_mm, dtype=np.float64)
+    target = np.full(n_dims, target_res, dtype=np.float64)
+    if needs_resampling(res, target):
+        # Upper-bound resampled voxel count conservatively across rounding conventions.
+        sizes = [
+            math.ceil(size * mm / target_res)
+            for size, mm in zip(shape, spacing_mm, strict=True)
+        ]
+    else:
+        sizes = list(shape)
+    if crop is not None:
+        cropped = crop_shape_for_levels(crop, n_dims=n_dims, n_levels=n_levels)
+        sizes = [min(size, limit) for size, limit in zip(sizes, cropped, strict=True)]
+    return padded_shape_for_levels(sizes, min_pad, n_dims=n_dims, n_levels=n_levels)
+
 
 def preprocess(
     image: RealArray,
     affine: DoubleArray,
     image_resolution: RealArray,
     ct: bool,
-    target_res: Resolution = 1.0,
-    n_levels: int = 5,
+    target_res: Resolution = DEFAULT_TARGET_RES,
+    n_levels: int = DEFAULT_N_LEVELS,
     crop: Size | None = None,
     min_pad: Size | None = None,
     *,
@@ -99,7 +171,7 @@ def preprocess(
 
     # resample image if necessary
     target_res = np.squeeze(utils.reformat_to_n_channels_array(target_res, n_dims))
-    if np.any((im_res > target_res + 0.05) | (im_res < target_res - 0.05)):
+    if needs_resampling(im_res, target_res):
         im_res = target_res
         im, aff = edit_volumes.resample_volume(im, aff, im_res)
         if on_resample is not None:
@@ -113,10 +185,7 @@ def preprocess(
 
     # crop image if necessary
     if crop is not None:
-        crop = utils.reformat_to_list(crop, length=n_dims, dtype="int")
-        crop_shape = [
-            utils.find_closest_number_divisible_by_m(s, 2**n_levels, "higher") for s in crop
-        ]
+        crop_shape = crop_shape_for_levels(crop, n_dims=n_dims, n_levels=n_levels)
         im, crop_idx = edit_volumes.crop_volume(
             im, cropping_shape=crop_shape, return_crop_idx=True, n_dims=n_dims
         )
@@ -131,13 +200,9 @@ def preprocess(
     )
 
     # pad image
-    input_shape = im.shape[:n_dims]
-    pad_shape = [
-        utils.find_closest_number_divisible_by_m(s, 2**n_levels, "higher") for s in input_shape
-    ]
-    min_pad = cast(list[int], utils.reformat_to_list(min_pad, length=n_dims, dtype="int"))
-    min_pad = [utils.find_closest_number_divisible_by_m(s, 2**n_levels, "higher") for s in min_pad]
-    pad_shape = np.maximum(pad_shape, min_pad)
+    pad_shape = padded_shape_for_levels(
+        im.shape[:n_dims], min_pad, n_dims=n_dims, n_levels=n_levels
+    )
     im, pad_idx = edit_volumes.pad_volume(
         im, padding_shape=pad_shape, return_pad_idx=True, n_dims=n_dims
     )

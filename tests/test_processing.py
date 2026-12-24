@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from medmlx_core.volumes import read_volume
 from recording_types import Recording
-from variant_fixtures import assert_reporting_units
+from variant_fixtures import assert_reporting_units, postprocess_gpu
 
 from synthseg_mlx import crop_for_qc, load_label_data, postprocess, preprocess
 from synthseg_mlx._typing import (
@@ -21,7 +21,6 @@ from synthseg_mlx._typing import (
     RealArray,
 )
 from synthseg_mlx.label_data import LABEL_FILES
-from synthseg_mlx.mlx_postprocess import postprocess_mlx
 
 nib = cast(NiftiApi, nib_runtime)
 
@@ -93,17 +92,19 @@ def test_postprocess_matches_upstream(
     def run(gpu: bool, volume_dtype: type[np.float64] | None) -> Postprocessed:
         """Postprocess fresh copies with the NumPy reference or the runner's MLX path."""
         common = (fixture["labels_segmentation"], fixture["labels_parcellation"], fixture["aff"])
-        flags = (fixture["im_res"], bool(fixture["fast"]), topology, bool(fixture["v1"]))
+        resolution, fast, v1 = fixture["im_res"], bool(fixture["fast"]), bool(fixture["v1"])
         if gpu:
             parc = None if parcellation is None else mx.array(parcellation)
-            return postprocess_mlx(
+            return postprocess_gpu(
                 mx.array(segmentation), parc, shape, fixture["pad_idx"], crop_idx, *common,
-                *flags, return_posteriors=return_posteriors,
+                resolution, fast=fast, topology_classes=topology, v1=v1,
+                return_posteriors=return_posteriors,
             )
         parc_host = None if parcellation is None else parcellation.copy()
         return postprocess(
             segmentation.copy(), parc_host, shape, fixture["pad_idx"], crop_idx, *common,
-            *flags, volume_dtype=volume_dtype, return_posteriors=return_posteriors,
+            resolution, fast=fast, topology_classes=topology, v1=v1,
+            volume_dtype=volume_dtype, return_posteriors=return_posteriors,
         )
 
     mask, posteriors, volumes = run(gpu, None)
@@ -209,7 +210,7 @@ def test_topology_tie_across_channels_before_cropping() -> None:
     topology[35] = 32
     # Channels 32 and 35 form a three-voxel component, tied with the last three.
     # Cropping away the first two voxels must not change the winning component.
-    mask, post, _ = postprocess_mlx(
+    mask, post, _ = postprocess_gpu(
         mx.array(seg), None, (5, 5, 7), np.array([0, 0, 2, 5, 5, 9]), None,
         labels, np.array([], dtype=np.int32), np.eye(4), np.ones(3),
         fast=False, topology_classes=topology, v1=False,
@@ -229,7 +230,7 @@ def test_parcellation_preserves_partial_planes_and_volumes() -> None:
     parcels[:, :15, ..., 1] = 1
     parcels[:, 15, ..., 2] = 1
     parcels[:, 16, ..., 3] = 1
-    mask, _, volumes = postprocess_mlx(
+    mask, _, volumes = postprocess_gpu(
         mx.array(seg), mx.array(parcels), (17, 255, 129), np.array([0, 1, 0, 17, 256, 129]),
         None, np.array([0, 3, 42]), np.array([0, 1001, 1002, 2001, 2002]), np.eye(4), np.ones(3),
         fast=True, topology_classes=None, v1=False, return_posteriors=False,

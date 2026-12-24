@@ -10,10 +10,11 @@ the volume is in RAS order.
 from __future__ import annotations
 
 import gzip
+import math
 import os
 import shutil
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
@@ -38,9 +39,10 @@ if TYPE_CHECKING:
     from synthseg_mlx.mlx_model import SynthSegModel
 
 import numpy as np
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
+from medmlx_core.geometry import same_grid
 from medmlx_core.outputs import Artifact, OutputLabel, artifact
 from medmlx_core.outputs import RunResult as _RunResult
 from medmlx_core.volumes import read_volume, write_volume
@@ -63,6 +65,8 @@ MODEL: ModelDeclaration = {
         {"images": {"image_path": {"modality": "CT", "units": "HU"}}, "arguments": {"ct": True}},
     ],
     "run": "synthseg_mlx.medmlx:run",
+    "validate_arguments": "synthseg_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "synthseg_mlx.medmlx:estimate_peak_bytes",
     "cohort": "synthseg_mlx.medmlx:load_model",
     # Measured MLX peak for an uncropped 192x256x256 T1 MRI with parcellation, the
     # default `run` path; larger inputs need more and `crop` lowers it.
@@ -219,6 +223,47 @@ def _move_from(staged: Path) -> Callable[[Path], None]:
     return lambda target: os.replace(staged, target)
 
 
+def estimate_peak_bytes(
+    *, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+) -> int | None:
+    """Scale the measured parcellation peak by padded 1 mm network volume."""
+    if len(images) != 1 or arguments.get("weights_path") is not None:
+        return None
+    image = images[0]
+    spacing = image["spacing_mm"]
+    if spacing is None or physical_extent_mm(image) is None:
+        return None
+    from synthseg_mlx.processing import network_padded_shape
+
+    crop = _validate_crop(cast(int | Sequence[int] | None, arguments.get("crop")))
+    padded = math.prod(network_padded_shape(
+        image["shape"], spacing, crop=crop, min_pad=crop if crop is not None else _MIN_PAD,
+    ))
+    # Standard FP32 parcellation, decimal bytes (docs/technical.md). Use the
+    # larger recorded Mac peak for an unknown device. Beyond the largest grid
+    # retain the original full-volume slope rather than extrapolating a plateau.
+    anchor = 160 * 192 * 192
+    full = 192 * 256 * 256
+    baseline = 424_000_000
+    measured = 4_672_000_000 if device.get("device_name") == "Apple M5 Max" else 6_275_000_000
+    if padded <= anchor:
+        return baseline + math.ceil((measured - baseline) * padded / anchor)
+    full_peak = 7_800_000_000
+    if padded < full:
+        return measured + math.ceil((full_peak - measured) * (padded - anchor) / (full - anchor))
+    return baseline + math.ceil((full_peak - baseline) * padded / full)
+
+
+def validate_arguments(
+    *, robust: bool, fast: bool, v1: bool, parc: bool, precision: Precision,
+    crop: int | Sequence[int] | None, **_: object,
+) -> None:
+    """Validate network selection, precision and crop dimensions without file I/O."""
+    _check_variant(robust=robust, fast=fast, v1=v1, parc=parc, precision=precision)
+    _validate_crop(crop)
+
+
 def run(
     *,
     image_path: str | os.PathLike[str],
@@ -333,7 +378,7 @@ def run(
         image,
         source,
         paths,
-        models_dir,
+        weights_revision(models_dir),
         lambda labels: _load_model(models_dir, labels, variant, parc=parc, precision=precision),
         ct=ct,
         variant=variant,
@@ -368,6 +413,7 @@ class LoadedSynthSeg:
         _require_weight_files(self._models_dir, self._variant, parc=parc)
         self._parc = parc
         self._precision: Precision = precision
+        self._revision = weights_revision(self._models_dir)
         self._network: SynthSegModel | None = _load_model(
             self._models_dir,
             select_labels(self._variant, parc=parc),
@@ -405,7 +451,7 @@ class LoadedSynthSeg:
                 image,
                 source,
                 paths,
-                self._models_dir,
+                self._revision,
                 lambda _labels: network,
                 ct=ct,
                 variant=self._variant,
@@ -508,7 +554,7 @@ def _segment(
     image: Path,
     source: Volume[StoredScalar],
     paths: dict[str, Path],
-    models_dir: Path,
+    revision: str | None,
     load: Callable[[LabelSelection], SynthSegModel],
     *,
     ct: bool,
@@ -550,7 +596,7 @@ def _segment(
         )
     cast(dict[str, object], details).update(
         ct=ct, runtime=runtime, duration_seconds=round(time.perf_counter() - started, 3),
-        weights_revision=weights_revision(models_dir)
+        weights_revision=revision,
     )
     cast(dict[str, object], details).update(
         variant=variant.value,
@@ -696,6 +742,7 @@ def _execute(
     """Run the selected segmentation, parcellation and QC graphs natively in MLX."""
 
     from medmlx_core.runtime import (
+        bounded_cache_limit,
         import_mlx,
         mlx_default_device_name,
     )
@@ -719,8 +766,7 @@ def _execute(
     model_load_seconds = time.perf_counter() - loaded_started
     _write_tables(paths, labels, variant)
     posteriors_path = paths["posteriors"] if save_posteriors else None
-    previous_cache_limit = mlxc.set_cache_limit(PREDICT_CACHE_LIMIT)
-    try:
+    with bounded_cache_limit(mlxc, PREDICT_CACHE_LIMIT):
         network_started = time.perf_counter()
         image_arr = prepare_network_input(prepared.network_input)
         segmentation, cortex_prediction = model.segmentation_predictions(
@@ -795,8 +841,6 @@ def _execute(
             variant, posteriors_path,
         )
         postprocessing_seconds += time.perf_counter() - final_started
-    finally:
-        mlxc.set_cache_limit(previous_cache_limit)
     peak_memory_bytes = mlxc.get_peak_memory()
     runtime: RuntimeFacts = {
         "backend": "mlx",
@@ -962,8 +1006,8 @@ def _write_prediction(
         raise ModelExecutionError("SynthSeg wrote labels outside its declared parcellation")
 
     if not prepared.resampled:
-        if source.data.shape != mask.shape or not np.allclose(
-            source.affine, prepared.affine, atol=1e-4
+        if not same_grid(
+            source.data.shape, source.affine, mask.shape, prepared.affine, atol_mm=1e-4
         ):
             raise ModelExecutionError("SynthSeg did not write the matching resampled image")
         if int(source.header["xyzt_units"]) & 0x07 in (1, 3):
