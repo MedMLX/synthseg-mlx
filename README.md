@@ -93,7 +93,7 @@ output with or without `parc`, unlike upstream's QC without `--parc`.
 | `resampled_input` | `resampled_input.nii.gz` | The input on the mask's grid, or a copy when no resampling was needed |
 | `volumes` | `volumes.csv` | Soft volumes in mm³; total intracranial volume comes first, except for v1 |
 | `qc_scores` | `qc.csv` | Eight regional QC scores from 0 to 1 |
-| `posteriors` | `posteriors.nii.gz` | float32 per-label probabilities on the mask's grid; only with `save_posteriors=True` |
+| `posteriors` | `posteriors.nii.gz` | With `save_posteriors=True`, a 4D float32 array on the mask grid. The last axis follows sorted segmentation label IDs, starting with background (0), even when `parc=True`. |
 
 `run` returns `{"outputs": {...}, "artifacts": {...}, "details": {...}}`. `artifacts` describes each file by role (the mask as a label map with its label names), and `details` holds run metadata.
 
