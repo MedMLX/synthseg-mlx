@@ -30,6 +30,7 @@ from medmlx_core.nax_conv import (
     nax_available,
     nax_conv3d,
     nax_conv3d_beneficial,
+    try_nax_conv3d,
 )
 from medmlx_core.runtime import (
     bounded_cache_limit,
@@ -298,32 +299,27 @@ class FastConv3d(nn.Conv3d):
 
     def __call__(self, values: NativeArray) -> NativeArray:
         """Apply small-channel, M5 NAX, or fallback Conv3d over NDHWC tensors."""
-        spatial = (int(values.shape[1]), int(values.shape[2]), int(values.shape[3]))
         in_channels = int(values.shape[-1])
-        out_channels = int(self.weight.shape[0])
         if self._fp16:
             keep_fp16 = values.dtype == mx.float16
             values_fp16 = values if keep_fp16 else values.astype(mx.float16)
             weight_fp16, bias_fp16 = self._fp16_params()
-            if nax_available(mx) and nax_conv3d_beneficial(
-                spatial, in_channels, out_channels, dtype_bits=16
-            ):
-                packed = self._packed_cache.get(
-                    self.weight, layout="ndhwc", dtype=mx.float16, mx=mx
-                )
-                out = nax_conv3d(values_fp16, packed, bias_fp16, layout="ndhwc", mx=mx)
-            else:
+            out = try_nax_conv3d(
+                values_fp16, self.weight, bias_fp16,
+                cache=self._packed_cache, layout="ndhwc", mx=mx,
+            )
+            if out is None:
                 out = mx.conv3d(values_fp16, weight_fp16, padding=1) + bias_fp16
             return out if keep_fp16 else out.astype(mx.float32)
         if in_channels == 1 and small_channel_conv3d_eligible(
             values, self.weight, layout="ndhwc"
         ):
             return small_channel_conv3d(values, self.weight, self.bias, layout="ndhwc", mx=mx)
-        if nax_available(mx) and nax_conv3d_beneficial(
-            spatial, in_channels, out_channels, dtype_bits=32
-        ):
-            packed = self._packed_cache.get(self.weight, layout="ndhwc", mx=mx)
-            return nax_conv3d(values, packed, self.bias, layout="ndhwc", mx=mx)
+        out = try_nax_conv3d(
+            values, self.weight, self.bias, cache=self._packed_cache, layout="ndhwc", mx=mx
+        )
+        if out is not None:
+            return out
         if in_channels in (2, 3, 4) and small_channel_conv3d_eligible(
             values, self.weight, layout="ndhwc"
         ):

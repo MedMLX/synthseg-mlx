@@ -43,6 +43,7 @@ from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_e
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.geometry import same_grid
+from medmlx_core.loaded_model import LoadedModel
 from medmlx_core.outputs import Artifact, OutputLabel, artifact
 from medmlx_core.outputs import RunResult as _RunResult
 from medmlx_core.volumes import read_volume, write_volume
@@ -390,8 +391,10 @@ def run(
     )
 
 
-class LoadedSynthSeg:
+class LoadedSynthSeg(LoadedModel["SynthSegModel"]):
     """SynthSeg networks loaded once for several images; see :func:`load_model`."""
+
+    label = "SynthSeg model"
 
     def __init__(
         self,
@@ -408,19 +411,20 @@ class LoadedSynthSeg:
         )
         from medmlx_core.runtime import import_mlx
 
-        self._mx = import_mlx()
+        mx = import_mlx()
         self._models_dir = model_folder("synthseg", weights_path)
         _require_weight_files(self._models_dir, self._variant, parc=parc)
         self._parc = parc
         self._precision: Precision = precision
         self._revision = weights_revision(self._models_dir)
-        self._network: SynthSegModel | None = _load_model(
+        network = _load_model(
             self._models_dir,
             select_labels(self._variant, parc=parc),
             self._variant,
             parc=parc,
             precision=precision,
         )
+        super().__init__(network, mx)
 
     def run(
         self,
@@ -434,9 +438,7 @@ class LoadedSynthSeg:
     ) -> RunResult:
         """Segment one image with the loaded networks; arguments and outputs as in :func:`run`."""
 
-        network = self._network
-        if network is None:
-            raise RuntimeError("This SynthSeg model is closed")
+        network = self.network
         started = time.perf_counter()
         image, paths, source, checked_crop = _case_inputs(
             image_path,
@@ -466,18 +468,6 @@ class LoadedSynthSeg:
             # would otherwise add to the next case's peak and footprint.
             network.release_weight_caches()
             self._mx.clear_cache()
-
-    def close(self) -> None:
-        """Release the networks; later calls to :meth:`run` fail."""
-
-        self._network = None
-        self._mx.clear_cache()
-
-    def __enter__(self) -> LoadedSynthSeg:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
 
 
 def load_model(
