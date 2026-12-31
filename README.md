@@ -30,6 +30,9 @@ Segment brain MRI or CT scans and measure regional volumes.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -201,9 +204,19 @@ quality = qc_scores(raw_qc, **options)
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `synthseg` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `segment` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+medmlx doctor synthseg
 medmlx describe synthseg
+```
+
+For a resampled MRI, inspect `outputs/cli-brain/mask.nii.gz` on the resampled grid. For CT, also set `ct=true`.
+
+```sh
+medmlx run synthseg image_path=brain.nii.gz output_dir=outputs/cli-brain
 ```
 
 ## License
