@@ -44,7 +44,6 @@ def _argmax_kernel() -> MetalKernel:
         uint nan_index = simd_min(first_nan);
         if (lane == 0) indices[voxel] = nan_index < C ? nan_index : winner;
         """,
-        compile_options={"math_mode": "safe"},
     )
 
 

@@ -414,7 +414,6 @@ def _direct_conv_kernel() -> MetalKernel:
         }
     }
     """,
-            compile_options={"math_mode": "safe"},
         )
 
 
@@ -743,7 +742,6 @@ if (i >= N) return;
 float v = float(x[i]);
 out[i] = OT(v > 0.0f ? v : (metal::exp(v) - 1.0f));
 """,
-        compile_options={"math_mode": "safe"},
     )
 
 
@@ -763,7 +761,6 @@ float v = float(x[i]);
 float e = v > 0.0f ? v : (metal::exp(v) - 1.0f);
 out[i] = OT((e - mean[c]) * inv_std_w[c] + bias[c]);
 """,
-        compile_options={"math_mode": "safe"},
     )
 
 
@@ -784,7 +781,6 @@ float e = v > 0.0f ? v : (metal::exp(v) - 1.0f);
 skip[i] = OT(e);
 out[i] = OT((e - mean[c]) * inv_std_w[c] + bias[c]);
 """,
-        compile_options={"math_mode": "safe"},
     )
 
 
@@ -1380,7 +1376,6 @@ for (uint co=0;co<O;++co) {
     out[out_base+co]=RELU?(isnan(v)?v:max(v,0.f)):v;
 }
 """,
-        compile_options={"math_mode": "safe"},
     )
 
 
@@ -1420,7 +1415,6 @@ for(int kd=0;kd<2;kd++) {
 ulong output=(((ulong(batch)*(D/2)+d)*(H/2)+h)*(W/2)+w)*C+channel;
 out[output]=pooled;
 """,
-        compile_options={"math_mode": "safe"},
     )
 
 
@@ -1683,7 +1677,6 @@ for (int kd = 0; kd < K; ++kd) {
 }
 out[base + ulong(row) * W * C + wc] = value;
 """,
-        compile_options={"math_mode": "safe"},
     )
 
 

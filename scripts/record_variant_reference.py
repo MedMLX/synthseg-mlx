@@ -16,11 +16,21 @@ import tempfile
 from io import BytesIO
 from pathlib import Path
 from types import ModuleType
-from typing import Protocol, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack, cast
+from unittest.mock import patch
 
-import nibabel as nib
+import nibabel as nib_runtime
 import numpy as np
 import numpy.typing as npt
+
+if TYPE_CHECKING:
+    from record_preprocessing_reference import ArchiveWriter
+
+    from synthseg_mlx._typing import NiftiApi, RealArray
+
+# Keep the TensorFlow recorder independent of the MLX runtime environment.
+nib = cast("NiftiApi", nib_runtime)
+save_archive = cast("ArchiveWriter", np.savez_compressed)
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures/variants"
@@ -43,14 +53,14 @@ class Variable(Protocol):
     def assign(self, value: Array) -> None: ...
 
 
-class Graph(Protocol):
+class Graph[Output](Protocol):
     """The parts of a Keras model used here."""
 
     inputs: list[object]
     output: object
     weights: list[Variable]
 
-    def predict(self, inputs: Array | list[Array], *, verbose: int) -> list[Array]: ...
+    def predict(self, inputs: Array | list[Array], *, verbose: int) -> Output: ...
 
 
 class Geometry(TypedDict):
@@ -91,7 +101,11 @@ def load_upstream(source: Path, directory: Path) -> tuple[ModuleType, ModuleType
         setattr(np, name, scalar)  # aliases that upstream uses and NumPy 2 removed
     sys.path.insert(0, str(directory))
     predictor = importlib.import_module("SynthSeg.predict_synthseg")
-    keras.Model.load_weights = lambda *_args, **_kwargs: None  # seeded weights are set below
+
+    def skip_checkpoint(*_args: object, **_kwargs: object) -> None:
+        """The graph receives deterministic weights after construction."""
+
+    keras.Model.load_weights = skip_checkpoint
     return predictor, importlib.import_module("ext.neuron.models")
 
 
@@ -112,25 +126,26 @@ def seeded_weights(fixture: Fixture) -> Fixture:
     return weights
 
 
-def build(predictor: ModuleType, unets: ModuleType, fixture: Fixture) -> tuple[Graph, Graph]:
+def build(
+    predictor: ModuleType, unets: ModuleType, fixture: Fixture,
+) -> tuple[Graph[list[Array]], Graph[Array]]:
     """Build upstream's graph at the fixture's widths; also return the parcellation input."""
     unet, encoder = unets.unet, unets.conv_enc
     widths = {"l2l": int(fixture["denoiser_features"])}
     captured: list[object] = []
 
-    def small_unet(*args: object, **kwargs: object) -> Graph:
+    def small_unet(*args: object, **kwargs: object) -> Graph[object]:
         if kwargs["name"] == "unet_parc":
-            captured.append(cast(Graph, kwargs["input_model"]).output)
+            captured.append(cast(Graph[object], kwargs["input_model"]).output)
         kwargs["nb_features"] = widths.get(str(kwargs["name"]), int(fixture["features"]))
         return unet(*args, **kwargs)
 
-    def small_encoder(*args: object, **kwargs: object) -> Graph:
+    def small_encoder(*args: object, **kwargs: object) -> Graph[object]:
         if "nb_features" in kwargs:  # the QC network; U-Nets pass their width by position
             kwargs["nb_features"] = int(fixture["features"])
         return encoder(*args, **kwargs)
 
-    unets.unet, unets.conv_enc = small_unet, small_encoder
-    try:
+    with patch.object(unets, "unet", small_unet), patch.object(unets, "conv_enc", small_encoder):
         flip = fixture["flip_indices"]
         model = predictor.build_model(
             path_model_segmentation=__file__,
@@ -147,8 +162,6 @@ def build(predictor: ModuleType, unets: ModuleType, fixture: Fixture) -> tuple[G
             do_parcellation=True,
             do_qc=True,
         )
-    finally:
-        unets.unet, unets.conv_enc = unet, encoder
     weights = seeded_weights(fixture)
     names = {variable.name for variable in model.weights}
     if names != set(weights):
@@ -177,18 +190,19 @@ def postprocess(
 
 
 def run_image(
-    predictor: ModuleType, model: Graph, fixture: Fixture, image: Array, affine: Array, *,
+    predictor: ModuleType, model: Graph[list[Array]], fixture: Fixture,
+    image: RealArray, affine: RealArray, *,
     ct: bool = False, crop: int | None = None,
 ) -> tuple[Fixture, Array]:
     """Run upstream's file pipeline; also return volumes accumulated in float64."""
     with tempfile.TemporaryDirectory() as temporary:
         path, resampled = Path(temporary) / "image.nii.gz", Path(temporary) / "resampled.nii.gz"
-        nib.save(nib.Nifti1Image(image, affine), path)
+        nib.save(nib.Nifti1Image(image, affine), str(path))
         data, grid, _, resolution, shape, padding, cropping = predictor.preprocess(
             str(path), ct=ct, n_levels=4, crop=crop, min_pad=crop or SIZE,
             path_resample=str(resampled),
         )
-        prepared = np.asarray(nib.load(resampled if resampled.is_file() else path).dataobj)
+        prepared = np.asarray(nib.load(str(resampled if resampled.is_file() else path)).dataobj)
     outputs = model.predict([data, np.array([data.shape[1:-1]])], verbose=0)
     geometry = Geometry(
         shape=shape, pad_idx=padding, crop_idx=cropping, aff=grid, im_res=resolution
@@ -211,7 +225,7 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path, default=ROOT / "work/real-reference")
     args = parser.parse_args()
-    scan = np.asarray(nib.load(args.ct).dataobj, dtype=np.float32)
+    scan = np.asarray(nib.load(str(args.ct)).dataobj, dtype=np.float32)
     crop = scan[150 : 150 + SIZE, 220 : 220 + SIZE, 40 : 40 + SIZE]
     larger = scan[150 : 154 + SIZE, 220 : 224 + SIZE, 40 : 44 + SIZE]
     if crop.shape != (SIZE,) * 3 or larger.shape != (SIZE + 4,) * 3 or np.ptp(crop) == 0:
@@ -233,7 +247,7 @@ def main() -> None:
             mask, posteriors, volumes = postprocess(
                 predictor, fixture, outputs, np.float32, **geometry
             )
-            record = {
+            record: Fixture = {
                 "input": network_input, "segmentation": outputs[0], "parcellation": outputs[1],
                 "qc": outputs[2], "mask": mask, "posteriors": posteriors, "volumes": volumes,
                 "parcellation_input": parcellation_input.predict(network_input, verbose=0),
@@ -245,7 +259,7 @@ def main() -> None:
                 cropped, _ = run_image(predictor, model, fixture, larger, np.eye(4), crop=SIZE)
                 record |= {f"ct_runner_{key}": value for key, value in tilted.items()}
                 record |= {f"crop_runner_{key}": value for key, value in cropped.items()}
-            np.savez_compressed(args.output / "variants" / path.name, **record)
+            save_archive(args.output / "variants" / path.name, **record)
             if path.stem == "standard":
                 np.savez_compressed(
                     args.output / "standard_reporting.npz",

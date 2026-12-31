@@ -58,9 +58,9 @@ def crop_shape_for_levels(
     crop: Size, *, n_dims: int = 3, n_levels: int = DEFAULT_N_LEVELS
 ) -> list[int]:
     """Return per-axis crop sizes rounded up to multiples of ``2 ** n_levels``."""
-    sizes = utils.reformat_to_list(crop, length=n_dims, dtype="int")
+    sizes = utils.spatial_sizes(crop, length=n_dims)
     multiple = 2**n_levels
-    return [utils.find_closest_number_divisible_by_m(s, multiple, "higher") for s in sizes]
+    return [utils.round_up(s, multiple) for s in sizes]
 
 
 def padded_shape_for_levels(
@@ -72,13 +72,11 @@ def padded_shape_for_levels(
 ) -> list[int]:
     """Return per-axis padded sizes rounded up to ``2 ** n_levels`` and at least ``min_pad``."""
     multiple = 2**n_levels
-    pad_shape = [
-        utils.find_closest_number_divisible_by_m(s, multiple, "higher") for s in input_shape
-    ]
+    pad_shape = [utils.round_up(s, multiple) for s in input_shape]
     if min_pad is None:
         return pad_shape
-    minimum = utils.reformat_to_list(min_pad, length=n_dims, dtype="int")
-    minimum = [utils.find_closest_number_divisible_by_m(s, multiple, "higher") for s in minimum]
+    minimum = utils.spatial_sizes(min_pad, length=n_dims)
+    minimum = [utils.round_up(s, multiple) for s in minimum]
     return [max(size, floor) for size, floor in zip(pad_shape, minimum, strict=True)]
 
 
@@ -170,7 +168,7 @@ def preprocess(
         im = im[..., 0]
 
     # resample image if necessary
-    target_res = np.squeeze(utils.reformat_to_n_channels_array(target_res, n_dims))
+    target_res = np.round(np.broadcast_to(np.asarray(target_res).reshape(-1), (n_dims,)), 3)
     if needs_resampling(im_res, target_res):
         im_res = target_res
         im, aff = edit_volumes.resample_volume(im, aff, im_res)
@@ -178,17 +176,13 @@ def preprocess(
             on_resample(im, aff)
 
     # align image
-    im = edit_volumes.align_volume_to_ref(
-        im, aff, aff_ref=np.eye(4), n_dims=n_dims, return_copy=False
-    )
+    im = edit_volumes.align_volume_to_ref(im, aff, aff_ref=np.eye(4))
     shape = list(im.shape[:n_dims])
 
     # crop image if necessary
     if crop is not None:
         crop_shape = crop_shape_for_levels(crop, n_dims=n_dims, n_levels=n_levels)
-        im, crop_idx = edit_volumes.crop_volume(
-            im, cropping_shape=crop_shape, return_crop_idx=True, n_dims=n_dims
-        )
+        im, crop_idx = edit_volumes.crop_volume(im, cropping_shape=crop_shape)
     else:
         crop_idx = None
 
@@ -203,12 +197,10 @@ def preprocess(
     pad_shape = padded_shape_for_levels(
         im.shape[:n_dims], min_pad, n_dims=n_dims, n_levels=n_levels
     )
-    im, pad_idx = edit_volumes.pad_volume(
-        im, padding_shape=pad_shape, return_pad_idx=True, n_dims=n_dims
-    )
+    im, pad_idx = edit_volumes.pad_volume(im, padding_shape=pad_shape, n_dims=n_dims)
 
     # add batch and channel axes
-    im = utils.add_axis(im, axis=[0, -1])
+    im = im[None, ..., None]
 
     return im, aff, im_res, shape, pad_idx, crop_idx
 
@@ -257,9 +249,7 @@ def postprocess(
         raise TypeError("post_patch_seg must be a NumPy array")
     post_patch_seg = np.squeeze(cast(RealArray, post_patch_seg))
     if fast | (topology_classes is None):
-        post_patch_seg = edit_volumes.crop_volume_with_idx(
-            post_patch_seg, pad_idx, n_dims=3, return_copy=False
-        )
+        post_patch_seg = edit_volumes.crop_volume_with_idx(post_patch_seg, pad_idx)
 
     # keep biggest connected component
     brain_mask = largest_component(np.sum(post_patch_seg[..., 1:], axis=-1) > 0.25)
@@ -290,7 +280,7 @@ def postprocess(
     )
     if (not fast) & (topology_classes is not None):
         post_patch_seg = edit_volumes.crop_volume_with_idx(
-            post_patch_seg, pad_idx, n_dims=3, return_copy=False
+            post_patch_seg, pad_idx
         )
 
     # get hard segmentation
@@ -306,9 +296,7 @@ def postprocess(
         if not isinstance(cast(object, post_patch_parc), np.ndarray):
             raise TypeError("post_patch_parc must be a NumPy array")
         post_patch_parc = np.squeeze(post_patch_parc)
-        post_patch_parc = edit_volumes.crop_volume_with_idx(
-            post_patch_parc, pad_idx, n_dims=3, return_copy=False
-        )
+        post_patch_parc = edit_volumes.crop_volume_with_idx(post_patch_parc, pad_idx)
         post_patch_parc[..., 0] = (~mask).astype(post_patch_parc.dtype)
         post_patch_parc /= np.sum(post_patch_parc, axis=-1)[..., np.newaxis]
         parcellation = cast(RealArray, post_patch_parc)
@@ -334,12 +322,10 @@ def postprocess(
         posteriors = post_patch_seg if return_posteriors else None
 
     # align prediction back to first orientation
-    seg = edit_volumes.align_volume_to_ref(
-        seg, aff=np.eye(4), aff_ref=aff, n_dims=3, return_copy=False
-    )
+    seg = edit_volumes.align_volume_to_ref(seg, aff=np.eye(4), aff_ref=aff)
     if cast(RealArray | None, posteriors) is not None:
         posteriors = edit_volumes.align_volume_to_ref(
-            cast(RealArray, posteriors), np.eye(4), aff_ref=aff, n_dims=3, return_copy=False
+            cast(RealArray, posteriors), np.eye(4), aff_ref=aff
         )
 
     # Background-only margins contribute no foreground volume. When not exported,
@@ -348,7 +334,7 @@ def postprocess(
     volume_posteriors = posteriors
     if volume_posteriors is None:
         volume_posteriors = edit_volumes.align_volume_to_ref(
-            post_patch_seg, np.eye(4), aff_ref=aff, n_dims=3, return_copy=False
+            post_patch_seg, np.eye(4), aff_ref=aff
         )
     accumulator = np.float64 if crop_idx is not None and volume_dtype is None else volume_dtype
     volumes = np.sum(volume_posteriors[..., 1:], axis=(0, 1, 2), dtype=accumulator)

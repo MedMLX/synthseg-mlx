@@ -98,10 +98,10 @@ def test_get_dims_and_padding_honor_explicit_n_dims_3(
     assert utils.get_dims((d, h, w), n_dims=3) == (3, 1)
     assert utils.get_dims((d, h, w, channels), n_dims=3) == (3, channels)
     vol = np.arange(d * h * w, dtype=np.float32).reshape((d, h, w))
-    padded, pad_idx = edit_volumes.pad_volume(vol, padding_shape=32, return_pad_idx=True, n_dims=3)
+    padded, pad_idx = edit_volumes.pad_volume(vol, padding_shape=32, n_dims=3)
     assert padded.shape == (32, 32, 32)
     assert pad_idx.shape == (6,)
-    recovered = edit_volumes.crop_volume_with_idx(padded, pad_idx, n_dims=3)
+    recovered = edit_volumes.crop_volume_with_idx(padded, pad_idx)
     np.testing.assert_array_equal(recovered, vol)
     pre_im, _, _, pre_shape, _, _ = preprocess(vol, np.eye(4), np.ones(3), ct=False, min_pad=32)
     assert pre_shape == [d, h, w]
@@ -213,6 +213,8 @@ def test_runner_subject_name_strips_only_trailing_nifti_suffix(
         for role in ("volumes", "qc_scores"):
             with Path(result["outputs"][role]).open(newline="", encoding="utf-8") as handle:
                 rows = list(csv.reader(handle))
+            assert len(rows) == 2 and len(rows[0]) == len(rows[1])
+            assert rows[0][0] == "subject"
             assert rows[1][0] == stem
 
 

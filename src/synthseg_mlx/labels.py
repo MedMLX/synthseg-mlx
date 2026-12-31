@@ -15,10 +15,8 @@ License.
 
 from __future__ import annotations
 
-# Extracted label correspondence and CSV writer; explicit integer scalars support NumPy 2.
-import csv
+# Extracted label correspondence and CSV headers; explicit integer scalars support NumPy 2.
 from collections.abc import Sequence
-from pathlib import Path
 from typing import cast
 
 import numpy as np
@@ -109,48 +107,3 @@ def csv_header(
     if last_first:
         header = [header[-1], *header[:-1]]
     return header
-
-
-def write_csv(
-    path_csv: str,
-    data: Sequence[object] | None,
-    unique_file: bool,
-    labels: IndexArray,
-    names: NameArray | None,
-    skip_first: bool = True,
-    last_first: bool = False,
-) -> None:
-    """Write or append to a CSV with one column per label.
-
-    With ``unique_file`` and ``data=None`` the file is created holding only a ``subject``
-    header built from the unique labels (their names when ``names`` is given); with
-    ``unique_file`` and ``data`` (subject name, then one value per column) one row is
-    appended. Without ``unique_file`` a two-row file (header, then ``data``) is written.
-    ``skip_first`` drops the background column and ``last_first`` moves the last column
-    (total intracranial volume) to the front. Raises ``ValueError`` if ``data`` is
-    ``None`` for a non-unique file.
-    """
-
-    # initialisation
-    Path(path_csv).parent.mkdir(parents=True, exist_ok=True)
-    header = csv_header(labels, names, skip_first=skip_first, last_first=last_first)
-    if (not unique_file) & (data is None):
-        raise ValueError("data can only be None when initialising a unique volume file")
-
-    # modify data
-    if unique_file:
-        if data is None:
-            type_open = "w"
-            data = ["subject", *header]
-        else:
-            type_open = "a"
-        data = [data]
-    else:
-        type_open = "w"
-        header = ["", *header]
-        data = [header, data]
-
-    # write csv
-    with open(path_csv, type_open) as csvFile:
-        writer = csv.writer(csvFile)
-        writer.writerows(cast(Sequence[Sequence[object]], data))

@@ -147,7 +147,6 @@ def _topology_kernel() -> MetalKernel:
         }
         words[v] = bits;
         """,
-        compile_options={"math_mode": "safe"},
     )
 
 
@@ -263,7 +262,6 @@ def _masked_post_op() -> Callable[[mx.array, mx.array, mx.array, mx.array, mx.ar
 def postprocess_segmentation(
     post_patch_seg: mx.array,
     *,
-    shape: Sequence[int],
     pad_idx: IndexArray,
     labels_segmentation: IndexArray,
     topology_classes: IndexArray | None,
@@ -277,7 +275,6 @@ def postprocess_segmentation(
     ``_SLAB_VOXELS`` voxels along the first axis, which bounds the device memory
     added to the network outputs to a few slab-sized copies.
     """
-    del shape  # Reserved for caller symmetry with crop pasting in finalize_postprocess.
     mlxc = _mx()
     seg = mlxc.squeeze(post_patch_seg)
     cleanup = not fast and topology_classes is not None
@@ -405,11 +402,11 @@ def finalize_postprocess(
             posteriors[..., 0] = 1
             posteriors[crop] = state.cropped
     label_map = edit_volumes.align_volume_to_ref(
-        labels, np.eye(4), aff_ref=aff, n_dims=3, return_copy=False
+        labels, np.eye(4), aff_ref=aff
     )
     if posteriors is not None:
         posteriors = edit_volumes.align_volume_to_ref(
-            posteriors, np.eye(4), aff_ref=aff, n_dims=3, return_copy=False
+            posteriors, np.eye(4), aff_ref=aff
         )
 
     # Background-only margins contribute no foreground volume, so the cropped,

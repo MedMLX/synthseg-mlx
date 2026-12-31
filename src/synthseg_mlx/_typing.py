@@ -19,10 +19,7 @@ type IndexArray = npt.NDArray[np.int32 | np.int64]
 type LabelArray = npt.NDArray[np.int32]
 type BoolArray = npt.NDArray[np.bool_]
 type NameArray = npt.NDArray[np.str_]
-type Scalar = int | float | bool | str | np.integer | np.floating
 type NumericScalar = int | float | np.integer | np.floating
-type FormatInput = Scalar | Sequence[Scalar] | HostArray
-type FormatValue = FormatInput | None
 type Size = int | Sequence[int] | IndexArray
 type Resolution = float | Sequence[float] | RealArray
 
@@ -117,10 +114,4 @@ class NiftiApi(Protocol):
         ...
     def save(self, img: ImageVolume, filename: str) -> None:
         """Write a NIfTI image to a path."""
-        ...
-
-
-class IntegerGridApi(Protocol):
-    def arange(self, stop: int) -> IntArray:
-        """Create integer indices from zero to the exclusive stop."""
         ...

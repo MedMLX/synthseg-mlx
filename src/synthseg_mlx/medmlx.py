@@ -9,6 +9,7 @@ the volume is in RAS order.
 
 from __future__ import annotations
 
+import csv
 import gzip
 import math
 import os
@@ -286,7 +287,7 @@ def run(
     [0, 1]; CT is first clipped to [0, 80] HU. The input must be finite and
     nonconstant, with at least three voxels per axis. The source dimension heuristic
     additionally rejects a final axis of three voxels. Four through ten emit a
-    warning and can fail later in padding when that axis remains ten or smaller.
+    warning.
     Normalization does not establish model accuracy for every contrast or acquisition.
     The image is resampled to 1 mm when a voxel size differs by more than 0.05 mm and
     reoriented to RAS for the networks; the written mask is oriented like the
@@ -754,7 +755,6 @@ def _execute(
     loaded_started = time.perf_counter()
     model = load(labels)
     model_load_seconds = time.perf_counter() - loaded_started
-    _write_tables(paths, labels, variant)
     posteriors_path = paths["posteriors"] if save_posteriors else None
     with bounded_cache_limit(mlxc, PREDICT_CACHE_LIMIT):
         network_started = time.perf_counter()
@@ -780,7 +780,6 @@ def _execute(
         # before QC and parcellation execute.
         state = postprocess_segmentation(
             segmentation,
-            shape=prepared.shape,
             pad_idx=prepared.pad_indices,
             labels_segmentation=labels.segmentation,
             topology_classes=labels.topology_classes,
@@ -944,30 +943,6 @@ def _load_model(
         ) from exc
 
 
-def _write_tables(
-    paths: dict[str, Path],
-    labels: LabelSelection,
-    variant: SynthSegVariant,
-    *,
-    volumes_row: list[str] | None = None,
-    qc_row: list[str] | None = None,
-) -> None:
-    """Write ``volumes.csv`` and ``qc.csv`` with SynthSeg's header and one subject row."""
-
-    from synthseg_mlx.labels import write_csv
-
-    # Initialize the source's subject/header contract, then append one result row.
-    write_csv(
-        str(paths["volumes"]),
-        volumes_row,
-        True,
-        labels.volume_labels,
-        labels.volume_names,
-        last_first=not variant.v1,
-    )
-    write_csv(str(paths["qc_scores"]), qc_row, True, labels.qc, labels.qc_names)
-
-
 def _write_prediction(
     image: Path,
     source: Volume[StoredScalar],
@@ -1036,17 +1011,18 @@ def _write_prediction(
     subject = image.name[: len(image.name) - suffix_len] if suffix_len else image.name
     volume_texts = [str(value) for value in volumes]
     qc_texts = [f"{value:.4f}" for value in quality_scores]
-    _write_tables(
-        paths,
-        labels,
-        variant,
-        volumes_row=[subject, *volume_texts],
-        qc_row=[subject, *qc_texts],
-    )
     volume_columns = csv_header(
         labels.volume_labels, labels.volume_names, last_first=not variant.v1
     )
     qc_columns = csv_header(labels.qc, labels.qc_names)
+    for path, columns, texts in (
+        (paths["volumes"], volume_columns, volume_texts),
+        (paths["qc_scores"], qc_columns, qc_texts),
+    ):
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["subject", *columns])
+            writer.writerow([subject, *texts])
     return {
         "labels": [{"value": value, "name": name} for value, name in sorted(names.items())],
         "voxel_counts": {

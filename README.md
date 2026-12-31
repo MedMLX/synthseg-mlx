@@ -113,8 +113,7 @@ Images must be:
   sizes that match the affine;
 - on orthogonal axes (rotation is fine).
 
-A last axis of three voxels is rejected; four to ten voxels gives a warning, and padding
-can fail if that axis stays ten voxels or fewer after preprocessing.
+A last axis of three voxels is rejected. Four to ten voxels trigger a warning.
 
 ### Local weights
 

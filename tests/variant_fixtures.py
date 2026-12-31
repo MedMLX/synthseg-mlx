@@ -45,7 +45,7 @@ def postprocess_gpu(
 ) -> tuple[LabelArray, RealArray | None, RealArray]:
     """Run the runner's postprocessing stages on given network posteriors."""
     state = postprocess_segmentation(
-        segmentation, shape=shape, pad_idx=pad_idx, labels_segmentation=labels_segmentation,
+        segmentation, pad_idx=pad_idx, labels_segmentation=labels_segmentation,
         topology_classes=topology_classes, fast=fast, return_posteriors=return_posteriors,
     )
     if parcellation is not None:
