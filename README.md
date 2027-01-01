@@ -7,7 +7,7 @@ Segment brain MRI or CT scans and measure regional volumes.
 [![PyPI](https://img.shields.io/pypi/v/synthseg-mlx)](https://pypi.org/project/synthseg-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/synthseg-mlx)](https://pypi.org/project/synthseg-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/synthseg-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/synthseg-mlx/blob/v0.6.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/synthseg-mlx/blob/v0.6.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/synthseg-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -36,7 +36,7 @@ create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "synthseg-mlx>=0.6.1"
+uv pip install "synthseg-mlx>=0.6.2"
 ```
 
 ## Run
@@ -208,7 +208,7 @@ For the CLI and MCP server, install the `segment` group in an isolated tool
 environment. Skip the install if you already have `medmlx[all,mcp]`.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.18.0"
 medmlx doctor synthseg
 medmlx describe synthseg
 ```
@@ -221,4 +221,4 @@ medmlx run synthseg image_path=brain.nii.gz output_dir=outputs/cli-brain
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/synthseg-mlx/blob/v0.6.1/LICENSE). See [third-party notices](https://github.com/MedMLX/synthseg-mlx/blob/v0.6.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
+[Apache-2.0](https://github.com/MedMLX/synthseg-mlx/blob/v0.6.2/LICENSE). See [third-party notices](https://github.com/MedMLX/synthseg-mlx/blob/v0.6.2/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
