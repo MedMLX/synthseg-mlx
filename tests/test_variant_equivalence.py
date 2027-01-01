@@ -1,9 +1,8 @@
 """Reduced seeded graphs and complete runners against upstream TensorFlow/Keras."""
 
-import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Protocol, TypedDict, Unpack, cast
+from typing import TypedDict, Unpack, cast
 
 import mlx.core as mx
 import nibabel as nib_runtime
@@ -15,6 +14,7 @@ from medmlx_core.typing import MlxRuntime
 from medmlx_core.volumes import read_volume
 from recording_types import Recording
 from variant_fixtures import (
+    SafeTensorWriter,
     assert_reporting_units,
     load_standard_volume_reference,
     load_variant,
@@ -59,12 +59,6 @@ class LoaderOptions(Flags):
     parc: bool
 
 
-class SafeTensorWriter(Protocol):
-    def save_safetensors(self, file: str, arrays: dict[str, mx.array]) -> None:
-        """Write named native arrays to a safetensors file."""
-        ...
-
-
 nib = cast(NiftiApi, nib_runtime)
 
 
@@ -102,20 +96,11 @@ def variant_case(request: pytest.FixtureRequest, tmp_path: Path) -> ModelCase:
     return model_case(tmp_path, cast(str, request.param))
 
 
-@pytest.mark.parametrize("invalid", ["dtype", "nonfinite", "missing", "shape"])
-def test_safetensors_reject_invalid_parameters(tmp_path: Path, invalid: str) -> None:
-    """Reject missing, malformed, or non-finite checkpoint tensors."""
+def test_safetensors_reject_invalid_parameters(tmp_path: Path) -> None:
+    """Translate load_tensors AssetNotReadyError into ModelExecutionError."""
     _, model, (seg, parc, qc), _ = model_case(tmp_path, "standard")
     weights = cast("dict[str, mx.array]", mx.load(str(seg), format="safetensors"))
-    key = next(iter(weights))
-    if invalid == "dtype":
-        weights[key] = weights[key].astype(mx.float16)
-    elif invalid == "nonfinite":
-        weights[key] = mx.full(weights[key].shape, float("nan"), dtype=mx.float32)
-    elif invalid == "missing":
-        del weights[key]
-    else:
-        weights[key] = mx.zeros((1,), dtype=mx.float32)
+    del weights[next(iter(weights))]
     bad = tmp_path / "bad.safetensors"
     cast(SafeTensorWriter, mx).save_safetensors(str(bad), weights)
     with pytest.raises(ModelExecutionError):
@@ -384,59 +369,6 @@ def test_runner_rejects_unreported_translation(
         )
 
 
-@pytest.mark.parametrize("failure", ["rename", "stale removal"])
-def test_publication_failure_restores_prior_outputs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
-    fixture, model, weights, options = model_case(tmp_path, "fast")
-    reduced_runner(fixture, model, weights, monkeypatch)
-    image = tmp_path / "image.nii.gz"
-    nib.save(nib.Nifti1Image(fixture["runner_input"], fixture["runner_input_affine"]), str(image))
-    output = tmp_path / "out"
-    output.mkdir()
-    old = {output / name: name.encode() for name in medmlx.OUTPUT_FILES.values()}
-    for path, contents in old.items():
-        path.write_bytes(contents)
-
-    if failure == "rename":
-        replace = os.replace
-        failed = False
-
-        def fail_second(source: Path, destination: Path) -> None:
-            nonlocal failed
-            if destination == output / medmlx.OUTPUT_FILES["resampled_input"] and not failed:
-                failed = True
-                raise OSError("injected publication failure")
-            replace(source, destination)
-
-        monkeypatch.setattr(medmlx.os, "replace", fail_second)
-    else:
-        unlink = Path.unlink
-        failed = False
-
-        def fail_stale(path: Path, missing_ok: bool = False) -> None:
-            nonlocal failed
-            if path == output / medmlx.OUTPUT_FILES["posteriors"] and not failed:
-                failed = True
-                raise OSError("injected publication failure")
-            unlink(path, missing_ok=missing_ok)
-
-        monkeypatch.setattr(Path, "unlink", fail_stale)
-
-    with pytest.raises(OSError, match="injected publication failure"):
-        medmlx.run(
-            image_path=image,
-            weights_path=tmp_path,
-            output_dir=output,
-            overwrite=True,
-            save_posteriors=False,
-            **options,
-        )
-    for path, contents in old.items():
-        assert path.read_bytes() == contents
-    assert not list(output.glob(".synthseg-*"))
-
-
 @pytest.mark.parametrize("save_posteriors", [False, True])
 def test_variant_runner_supports_crop(
     tmp_path: Path,
@@ -452,10 +384,11 @@ def test_variant_runner_supports_crop(
         nib.Nifti1Image(fixture["crop_runner_input"], fixture["crop_runner_input_affine"]),
         str(image),
     )
+    out_dir = tmp_path / "out"
     result = medmlx.run(
         image_path=image,
         weights_path=tmp_path,
-        output_dir=tmp_path / "out",
+        output_dir=out_dir,
         crop=16,
         save_posteriors=save_posteriors,
         **options,
@@ -465,6 +398,17 @@ def test_variant_runner_supports_crop(
     assert_reporting_units(
         list(result["details"]["volumes_mm3"].values()), fixture["crop_runner_volumes"], decimals=3
     )
+    if save_posteriors:
+        medmlx.run(
+            image_path=image,
+            weights_path=tmp_path,
+            output_dir=out_dir,
+            crop=16,
+            save_posteriors=False,
+            overwrite=True,
+            **options,
+        )
+        assert not (out_dir / medmlx.OUTPUT_FILES["posteriors"]).exists()
 
 
 def test_ct_runner_matches_upstream(

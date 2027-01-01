@@ -80,3 +80,20 @@ def test_peak_respects_resampling_tolerance_and_measured_crops() -> None:
             images=[{"parameter": "image_path", "shape": [256] * 3, "spacing_mm": [1.0] * 3}],
         )
         assert estimate is not None and estimate >= measured
+
+
+@pytest.mark.parametrize(
+    "bad_crop",
+    [False, True, (True, 16, 16), 0, -16, "64", [], [16, 16], [16, 16, 16, 16], [16, 0, 16]],
+)
+def test_validate_arguments_rejects_invalid_crop(bad_crop: object) -> None:
+    """Invalid crop types, shapes, booleans, and non-positive values fail argument validation."""
+    with pytest.raises(InvalidInputError, match="crop"):
+        medmlx.validate_arguments(
+            robust=False,
+            fast=False,
+            v1=False,
+            parc=True,
+            precision="source-fp32",
+            crop=cast("int | list[int] | None", bad_crop),
+        )

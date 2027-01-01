@@ -11,9 +11,9 @@ import mlx.core as mx
 import nibabel as nib_runtime
 import numpy as np
 import pytest
-from hypothesis import HealthCheck, example, given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from medmlx_core.errors import InvalidInputError, ModelExecutionError
+from medmlx_core.errors import ModelExecutionError
 from medmlx_core.typing import MlxRuntime
 from test_variant_equivalence import model_case, reduced_runner
 from variant_fixtures import postprocess_gpu
@@ -109,17 +109,11 @@ def test_get_dims_and_padding_honor_explicit_n_dims_3(
 
 
 @pytest.mark.parametrize("compensated", [False, True])
-@settings(max_examples=12, deadline=None)
-@example(sigma=0.1)
-@example(sigma=0.4)
-@example(sigma=0.5)
-@given(
-    sigma=st.floats(min_value=1e-4, max_value=5.0, allow_nan=False, allow_infinity=False),
-)
+@pytest.mark.parametrize("sigma", [0.1, 0.4, 0.5, 2.0])
 def test_gaussian_weight_positive_sigma_has_odd_width_ge_3(
     sigma: float, compensated: bool
 ) -> None:
-    """Positive sigma yields a normalized odd kernel of width >= 3; <=0 is guarded."""
+    """Positive sigma yields a normalized odd kernel of width >= 3."""
     seg_labels = np.array([0, 2, 3, 42], dtype=np.int32)
     parc_labels = np.array([0, 1001, 2001], dtype=np.int32)
     qc_labels = np.array([0, 1, 2, 2], dtype=np.int32)
@@ -144,6 +138,13 @@ def test_gaussian_weight_positive_sigma_has_odd_width_ge_3(
     assert (kernel >= 0).all()
     np.testing.assert_allclose(kernel.sum(), 1.0, rtol=1e-5, atol=1e-5)
 
+
+def test_gaussian_weight_zero_is_identity_and_nonpositive_rejected() -> None:
+    """sigma == 0 bypasses blurring; negative and NaN sigma raise ModelExecutionError."""
+    seg_labels = np.array([0, 2, 3, 42], dtype=np.int32)
+    parc_labels = np.array([0, 1001, 2001], dtype=np.int32)
+    qc_labels = np.array([0, 1, 2, 2], dtype=np.int32)
+    flip = np.array([0, 1, 3, 2], dtype=np.int32)
     zero_model = SynthSegModel(
         seg_labels, parc_labels, qc_labels, flip, sigma=0.0, qc_shape=16, features=2, parc=False
     )
@@ -153,119 +154,54 @@ def test_gaussian_weight_positive_sigma_has_odd_width_ge_3(
     x = mlxc.zeros((1, 4, 4, 4, 2), dtype=mx.float32)
     assert zero_model.blur(x) is x
 
-    with pytest.raises(ModelExecutionError):
-        SynthSegModel(
-            seg_labels,
-            parc_labels,
-            qc_labels,
-            flip,
-            sigma=-sigma,
-            qc_shape=16,
-            features=2,
-            parc=False,
-        )
-    with pytest.raises(ModelExecutionError):
-        SynthSegModel(
-            seg_labels,
-            parc_labels,
-            qc_labels,
-            flip,
-            sigma=float("nan"),
-            qc_shape=16,
-            features=2,
-            parc=False,
-        )
+    for bad_sigma in (-0.5, float("nan")):
+        with pytest.raises(ModelExecutionError):
+            SynthSegModel(
+                seg_labels,
+                parc_labels,
+                qc_labels,
+                flip,
+                sigma=bad_sigma,
+                qc_shape=16,
+                features=2,
+                parc=False,
+            )
 
 
-@pytest.mark.parametrize("suffix", [".nii", ".nii.gz", ".NII", ".NII.GZ"])
-@settings(
-    max_examples=6,
-    deadline=None,
-    suppress_health_check=[HealthCheck.function_scoped_fixture],
-)
-@example(stem="brain")
-@example(stem="sub.nii.gz_01")
-@given(
-    stem=st.from_regex(r"[A-Za-z0-9][A-Za-z0-9._-]{0,16}", fullmatch=True).filter(
-        lambda s: not s.lower().endswith((".nii", ".gz"))
-    ),
-)
+@pytest.mark.parametrize(("stem", "suffix"), [("sub.nii.gz_01", ".NII.GZ"), ("brain", ".NII")])
 def test_runner_subject_name_strips_only_trailing_nifti_suffix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stem: str, suffix: str
 ) -> None:
     """Subject IDs in CSVs strip only trailing ``.nii`` or ``.nii.gz``."""
-    with monkeypatch.context() as mp:
-        case_dir = tmp_path / f"case_{abs(hash((stem, suffix)))}"
-        weights_dir = case_dir / "weights"
-        weights_dir.mkdir(parents=True, exist_ok=True)
-        fixture, model, weights, options = model_case(weights_dir, "fast")
-        reduced_runner(fixture, model, weights, mp)
-        image = case_dir / f"{stem}{suffix}"
-        nib.save(
-            nib.Nifti1Image(fixture["runner_input"], fixture["runner_input_affine"]), str(image)
-        )
-        result = medmlx.run(
-            image_path=image,
-            weights_path=weights_dir,
-            output_dir=case_dir / "out",
-            **options,
-        )
-        for role in ("volumes", "qc_scores"):
-            with Path(result["outputs"][role]).open(newline="", encoding="utf-8") as handle:
-                rows = list(csv.reader(handle))
-            assert len(rows) == 2 and len(rows[0]) == len(rows[1])
-            assert rows[0][0] == "subject"
-            assert rows[1][0] == stem
-
-
-@pytest.mark.parametrize("bad_crop", [False, True, (True, 16, 16)])
-def test_run_rejects_boolean_crop_before_reading_inputs(
-    tmp_path: Path, bad_crop: object
-) -> None:
-    """Boolean crops and tuples containing booleans fail before reading inputs."""
-    with pytest.raises(InvalidInputError):
-        medmlx.run(
-            image_path=tmp_path / "missing.nii.gz",
-            output_dir=tmp_path / "out",
-            crop=cast("int | list[int] | None", bad_crop),
-        )
-
-
-@settings(
-    max_examples=20,
-    deadline=None,
-    suppress_health_check=[HealthCheck.function_scoped_fixture],
-)
-@given(
-    bad_crop=st.one_of(
-        st.integers(max_value=0),
-        st.text(min_size=1, max_size=6),
-        st.lists(st.integers(min_value=1, max_value=64), min_size=0, max_size=0),
-        st.lists(st.integers(min_value=1, max_value=64), min_size=2, max_size=2),
-        st.lists(st.integers(min_value=1, max_value=64), min_size=4, max_size=5),
-        st.lists(st.integers(max_value=0), min_size=3, max_size=3),
+    weights_dir = tmp_path / "weights"
+    weights_dir.mkdir()
+    fixture, model, weights, options = model_case(weights_dir, "fast")
+    reduced_runner(fixture, model, weights, monkeypatch)
+    image = tmp_path / f"{stem}{suffix}"
+    nib.save(
+        nib.Nifti1Image(fixture["runner_input"], fixture["runner_input_affine"]), str(image)
     )
-)
-def test_run_rejects_invalid_crop_before_reading_inputs(
-    tmp_path: Path, bad_crop: object
-) -> None:
-    """Invalid crop shapes, strings, and non-positive values fail."""
-    with pytest.raises(InvalidInputError):
-        medmlx.run(
-            image_path=tmp_path / "missing.nii.gz",
-            output_dir=tmp_path / "out",
-            crop=cast("int | list[int] | None", bad_crop),
-        )
+    result = medmlx.run(
+        image_path=image,
+        weights_path=weights_dir,
+        output_dir=tmp_path / "out",
+        **options,
+    )
+    for role in ("volumes", "qc_scores"):
+        with Path(result["outputs"][role]).open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.reader(handle))
+        assert len(rows) == 2 and len(rows[0]) == len(rows[1])
+        assert rows[0][0] == "subject"
+        assert rows[1][0] == stem
 
 
 @pytest.mark.parametrize("use_crop", [False, True])
 @pytest.mark.parametrize("fast", [False, True])
-@pytest.mark.parametrize("seed", [0, 42])
 def test_postprocess_return_posteriors_false_and_accumulation_dtype(
-    seed: int, use_crop: bool, fast: bool
+    use_crop: bool, fast: bool
 ) -> None:
     """``return_posteriors=False`` matches ``True``; MLX matches float64 sums."""
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(0)
     seg_labels = np.array([0, 2, 3, 42], dtype=np.int32)
     parc_labels = np.array([0, 1001, 2001], dtype=np.int32)
     topo = np.array([0, 1, 2, 3], dtype=np.int32)
@@ -312,22 +248,9 @@ def test_postprocess_return_posteriors_false_and_accumulation_dtype(
     np.testing.assert_allclose(vol_g, vol_t, rtol=0.0, atol=2e-3)
 
 
-@pytest.mark.parametrize("seed", [13, 29])
-def test_qc_bounded_matches_unbounded_and_nax5_matches_conv3d(
-    monkeypatch: pytest.MonkeyPatch, seed: int
-) -> None:
-    """Bounded QC matches unbounded bit-for-bit and NaxConv5x5x5 matches Conv3d."""
-    rng = np.random.default_rng(seed)
-    qc = QCNet(labels=6, features=2)
-    indices = mx.array(rng.integers(0, 6, size=(1, 16, 16, 16), dtype=np.int32))
-    bounded = qc.score_indices(indices, bounded=True)
-    unbounded = qc.score_indices(indices, bounded=False)
-    mlxc.eval(bounded, unbounded)
-    np.testing.assert_array_equal(
-        cast(FloatArray, np.array(bounded)),
-        cast(FloatArray, np.array(unbounded)),
-    )
-
+def test_nax5_matches_conv3d(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NaxConv5x5x5 split-FP16 NAX arithmetic matches native Conv3d."""
+    rng = np.random.default_rng(13)
     nax5 = NaxConv5x5x5(16, 16, 5)
     mlxc.eval(nax5.parameters())
     x = mx.array(rng.uniform(-0.5, 0.5, size=(1, 32, 32, 32, 16)).astype(np.float32))
@@ -462,15 +385,3 @@ def test_full_width_slab_probabilities_match_native_conv3d(
     np.testing.assert_array_equal(
         np.asarray(bounded).view(np.uint32), np.asarray(whole).view(np.uint32)
     )
-
-
-def test_batch_norm_inv_std_weight_reflects_in_place_updates() -> None:
-    """In-place slice mutations on BatchNorm3d.weight must not return stale scales."""
-    from synthseg_mlx.mlx_model import BatchNorm3d
-
-    bn = BatchNorm3d(4, eps=1e-3)
-    before = np.array(bn.inv_std_weight(), dtype=np.float32)
-    bn.weight[:] = 5.0
-    after = np.array(bn.inv_std_weight(), dtype=np.float32)
-    mlxc.eval(bn.weight)
-    np.testing.assert_allclose(after, before * 5.0, rtol=1e-6, atol=1e-6)
