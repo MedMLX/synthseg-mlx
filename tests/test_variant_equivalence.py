@@ -339,6 +339,8 @@ def test_runner_converts_meter_and_micron_headers_to_millimeters(
     affine[:3] *= scale
     image = tmp_path / "image.nii.gz"
     converted = nib.Nifti1Image(fixture["runner_input"], affine)
+    converted.header.set_sform(affine, 4)
+    converted.header.set_qform(affine, 1)
     converted.header.set_xyzt_units(unit, "unknown")
     converted.header["pixdim"] = np.array(
         [1.0, *np.linalg.norm(affine[:3, :3], axis=0), 1.0, 1.0, 1.0, 1.0]
@@ -351,6 +353,8 @@ def test_runner_converts_meter_and_micron_headers_to_millimeters(
     for role in ("mask", "resampled_input"):
         written = nib.load(result["outputs"][role])
         assert written.header.get_xyzt_units()[0] == "mm"
+        if role == "mask":
+            assert [int(written.header[key]) for key in ("sform_code", "qform_code")] == [4, 1]
 
 
 def test_runner_rejects_unreported_translation(

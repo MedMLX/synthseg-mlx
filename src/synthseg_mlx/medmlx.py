@@ -864,14 +864,17 @@ def prepare_image(
     from synthseg_mlx.processing import preprocess
 
     loaded = np.asarray(source.data)
-    # read_volume gives the affine and voxel sizes in millimeters, converting meter and
-    # micron headers; the written files carry them with a millimeter spatial unit.
+    # read_volume gives the affine, forms and voxel sizes in millimeters, converting meter
+    # and micron headers; the written files carry them with a millimeter spatial unit.
     affine = source.affine
     resolution = np.array(source.zooms)
     header = cast(ImageHeader, source.header)
     if int(source.header["xyzt_units"]) & 0x07 in (1, 3):
         header = header.copy()
         header.set_zooms(source.zooms)
+        # Forms left in the source unit disagree with the affine, and NiBabel resets their codes.
+        header.set_sform(source.sform, source.sform_code)
+        header.set_qform(source.qform, source.qform_code)
         header.set_xyzt_units("mm", header.get_xyzt_units()[1])
 
     resampled = False

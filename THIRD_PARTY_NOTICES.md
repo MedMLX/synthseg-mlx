@@ -41,10 +41,9 @@ whose top-level `LICENSE.txt` is Apache-2.0.
 ## Network and reference provenance
 
 The native MLX network and array engine retain the SynthSeg network
-structure, checkpoint layer names and operation order described in
-`docs/development.md` on the `dev` branch.
+structure, checkpoint layer names and operation order.
 
-The independent reference recorder `scripts/make_variant_fixtures.py` executes
+The independent reference recorder `scripts/record_variant_reference.py` executes
 selected definitions from the external SynthSeg reference revision
 `2a2aa3bbfccb83f8253a51ca8b329b9938a2646d`, including:
 
